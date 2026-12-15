@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zaphyr321/Mali-patch-resonance-recomp.zip
-          token: ${{ secrets.GH_TOKEN }}
+          token: 
           path: src
 
       - name: Terapkan patch Mali
