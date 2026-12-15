@@ -21,7 +21,8 @@ jobs:
           path: src
       - name: Terapkan patch Mali
         working-directory: src
-        run: git apply ../patchrepo/Mali-patch-resonance-recomp
+        run: git apply ../patchrepo/Mali-patch-resonance-recomp.zip
+        
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
