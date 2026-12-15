@@ -145,7 +145,14 @@ jobs:
                   ]
                   add += "\n".join(B3) + "\n"
               if add:
-                  s2 = s[:m.end()] + add + s[m.end():]
+                  inc = ""
+                  if "#include <dirent.h>" not in s:
+                      inc += "#include <dirent.h>\n"
+                  if "#include <unistd.h>" not in s:
+                      inc += "#include <unistd.h>\n"
+                  if "#include <errno.h>" not in s:
+                      inc += "#include <errno.h>\n"
+                  s2 = inc + s[:m.end()] + add + s[m.end():]
                   open(p, "w", encoding="utf-8").write(s2)
                   print("::notice::patch diagnostik berhasil diterapkan")
 
