@@ -17,7 +17,7 @@ jobs:
           path: patchrepo
       - uses: actions/checkout@v4
         with:
-          repository: zaphyr/P3R-Port-android
+          repository: zaphyr321/P3R-Port-android
           path: src
       - name: Terapkan patch Mali
         working-directory: src
