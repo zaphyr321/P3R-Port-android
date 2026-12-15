@@ -15,31 +15,41 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: patchrepo
+
       - uses: actions/checkout@v4
         with:
-          repository: zaphyr321/P3R-Port-android
+          repository: zaphyr321/Mali-patch-resonance-recomp.zip
+          token: ${{ secrets.GH_TOKEN }}
           path: src
+
       - name: Terapkan patch Mali
         working-directory: src
-        run: git apply ../patchrepo/Mali-patch-resonance-recomp.zip
-        
+        run: |
+          unzip -o ../patchrepo/Mali-patch-resonance-recomp.zip -d ../patchrepo/extracted
+          find ../patchrepo/extracted -type f \( -name "*.patch" -o -name "*.diff" \) -exec git apply --whitespace=fix {} +
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Android SDK packages
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+
       - name: Third-party sources
         working-directory: src
         run: bash tools/setup.sh
+
       - name: Build APK
         working-directory: src
         run: bash tools/build_apk.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: p3rport
           path: src/build/*.apk
           if-no-files-found: error
+          
