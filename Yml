@@ -1,0 +1,44 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patchrepo
+      - uses: actions/checkout@v4
+        with:
+          repository: zaphyr/P3R-Port-android
+          path: src
+      - name: Terapkan patch Mali
+        working-directory: src
+        run: git apply ../patchrepo/mali.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      - name: Third-party sources
+        working-directory: src
+        run: bash tools/setup.sh
+      - name: Build APK
+        working-directory: src
+        run: bash tools/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p3rport
+          path: src/build/*.apk
+          if-no-files-found: error
