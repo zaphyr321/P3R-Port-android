@@ -3,7 +3,7 @@ name: build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, diag-v8, shim-dlopen]
 
 permissions:
   contents: read
@@ -13,20 +13,144 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: patchrepo
 
-      - uses: actions/checkout@v4
-        with:
-          repository: zaphyr321/Mali-patch-resonance-recomp.zip
-          token: 
-          path: src
-
-      - name: Terapkan patch Mali
-        working-directory: src
+      - name: Ekstrak zip source (kalau ada)
         run: |
-          unzip -o ../patchrepo/Mali-patch-resonance-recomp.zip -d ../patchrepo/extracted
-          find ../patchrepo/extracted -type f \( -name "*.patch" -o -name "*.diff" \) -exec git apply --whitespace=fix {} +
+          mkdir -p extracted
+          find . -maxdepth 1 -iname '*.zip' -print0 | sort -z | tail -z -n 1 | while IFS= read -r -d '' Z; do
+            echo "Ekstrak: $Z"
+            unzip -q -o "$Z" -d extracted
+          done
+
+      - name: Cari folder proyek
+        run: |
+          S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
+          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
+          D=$(dirname "$(dirname "$S")")
+          echo "Folder proyek: $D"
+          echo "PROJ=$D" >> "$GITHUB_ENV"
+
+      - name: Patch diagnostik partikel (universal, tidak pernah membuat job merah)
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        run: |
+          python3 - <<'PY' || true
+          import re, shutil, sys, glob
+
+          def main():
+              cands = glob.glob("runtime/src/nnsdk/nvn/vk.cpp") or glob.glob("**/nnsdk/nvn/vk.cpp", recursive=True)
+              if not cands:
+                  print("::notice::vk.cpp tidak ditemukan, patch diagnostik dilewati")
+                  return
+              p = cands[0]
+              s = open(p, encoding="utf-8").read()
+              has_diag = "diag partículas" in s
+              has_maps = "diag mapas" in s
+              has_shim = "diag shim" in s
+              has_dlo = "diag dlopen" in s
+              if has_diag and has_maps and has_shim and has_dlo:
+                  print("::notice::patch diagnostik sudah ada, dilewati")
+                  return
+              m = re.search(r'NVN_LOG\("features:[^;]*?vertexPipelineStoresAndAtomics[^;]*?\);\n', s, re.S)
+              if not m:
+                  print("::notice::anchor 'features:' tidak ditemukan, patch dilewati")
+                  return
+              head = s[:m.start()]
+              NL = "\\n"
+              add = ""
+              if not has_diag:
+                  if not re.search(r'std::vector<VkExtensionProperties>\s+exts\b', head) or not re.search(r'VkPhysicalDeviceFeatures\s+features\b', head):
+                      print("::notice::variabel exts/features tidak ada di lingkup, blok partikel dilewati")
+                  else:
+                      B1 = [
+                          "    // Diagnostico de particulas (parche universal): geometry/tess y transform feedback nativo.",
+                          "    {",
+                          "        auto has_ext_diag = [&](const char* name) {",
+                          "            for (const VkExtensionProperties& e : exts)",
+                          "                if (strcmp(e.extensionName, name) == 0) return 1;",
+                          "            return 0;",
+                          "        };",
+                          '        NVN_LOG("diag partículas: VK_EXT_transform_feedback %d, VK_EXT_conditional_rendering %d, VK_EXT_line_rasterization %d, "',
+                          '                "VK_EXT_primitive_topology_list_restart %d, VK_EXT_provoking_vertex %d; geometry %d, tess %d, vertex stores %d' + NL + '",',
+                          '                has_ext_diag("VK_EXT_transform_feedback"), has_ext_diag("VK_EXT_conditional_rendering"),',
+                          '                has_ext_diag("VK_EXT_line_rasterization"), has_ext_diag("VK_EXT_primitive_topology_list_restart"),',
+                          '                has_ext_diag("VK_EXT_provoking_vertex"), (int)features.geometryShader, (int)features.tessellationShader,',
+                          "                (int)features.vertexPipelineStoresAndAtomics);",
+                          "        if (!features.vertexPipelineStoresAndAtomics)",
+                          '            NVN_LOG("diag partículas: AVISO sin escrituras en el vertex shader: el transform feedback emulado no captura' + NL + '");',
+                          "    }",
+                      ]
+                      add += "\n".join(B1) + "\n"
+              if not has_maps:
+                  B2 = [
+                      "    // Diagnostico de driver: que libvulkan / shim / driver kustom esta realmente mapeado en este proceso.",
+                      "    {",
+                      '        FILE* maps_f = fopen("/proc/self/maps", "r");',
+                      "        if (maps_f) {",
+                      "            char maps_ln[512];",
+                      "            int maps_shown = 0;",
+                      "            bool maps_shim = false;",
+                      "            while (fgets(maps_ln, sizeof maps_ln, maps_f)) {",
+                      '                if (strstr(maps_ln, "libvkshim")) maps_shim = true;',
+                      '                if (strstr(maps_ln, "vkshim") || strstr(maps_ln, "gpu_driver") || strstr(maps_ln, "libvulkan") || strstr(maps_ln, "panvk")) {',
+                      "                    if (maps_shown < 8) {",
+                      "                        size_t maps_n = strlen(maps_ln);",
+                      "                        if (maps_n && maps_ln[maps_n - 1] == '\\n') maps_ln[maps_n - 1] = 0;",
+                      '                        NVN_LOG("diag mapas: %s' + NL + '", maps_ln);',
+                      "                        maps_shown++;",
+                      "                    }",
+                      "                }",
+                      "            }",
+                      "            fclose(maps_f);",
+                      '            NVN_LOG("diag mapas: libvkshim cargada %d' + NL + '", maps_shim ? 1 : 0);',
+                      "        }",
+                      "    }",
+                  ]
+                  add += "\n".join(B2) + "\n"
+              if not has_shim:
+                  B3 = [
+                      "    // Diagnostico del shim de driver: estado de gpu_driver y los mensajes del propio proceso en logcat.",
+                      "    {",
+                      "        char shim_pkg[128] = {0};",
+                      '        FILE* shim_cf = fopen("/proc/self/cmdline", "r");',
+                      "        if (shim_cf) {",
+                      "            size_t shim_n = fread(shim_pkg, 1, sizeof shim_pkg - 1, shim_cf);",
+                      "            shim_pkg[shim_n] = 0;",
+                      "            fclose(shim_cf);",
+                      "        }",
+                      "        char shim_dir[320];",
+                      '        snprintf(shim_dir, sizeof shim_dir, "/data/data/%s/files/gpu_driver", shim_pkg);',
+                      "        char shim_path[400];",
+                      '        snprintf(shim_path, sizeof shim_path, "%s/selected", shim_dir);',
+                      "        char shim_sel[128] = {0};",
+                      "        bool shim_read = false;",
+                      '        FILE* shim_sf = fopen(shim_path, "r");',
+                      "        if (shim_sf) {",
+                      "            size_t shim_n = fread(shim_sel, 1, sizeof shim_sel - 1, shim_sf);",
+                      "            shim_sel[shim_n] = 0;",
+                      "            fclose(shim_sf);",
+                      "            shim_read = true;",
+                      "            for (size_t shim_i = 0; shim_sel[shim_i]; shim_i++)",
+                      "                if (shim_sel[shim_i] == '\\n' || shim_sel[shim_i] == '\\r') { shim_sel[shim_i] = 0; break; }",
+                      "        }",
+                      '        NVN_LOG("diag shim: paquete \'%s\', selected \'%s\' (%s), no_custom_driver %d' + NL + '", shim_pkg, shim_sel,',
+                      '                shim_read ? "leido" : "NO existe", access("/sdcard/NieR/no_custom_driver", F_OK) == 0 ? 1 : 0);',
+                      "        if (shim_sel[0]) {",
+                      '            snprintf(shim_path, sizeof shim_path, "%s/%s", shim_dir, shim_sel);',
+                      "            DIR* shim_d = opendir(shim_path);",
+                      '            NVN_LOG("diag shim: dir \'%s\' opendir=%s' + NL + '", shim_path, shim_d ? "OK" : strerror(errno));',
+                      "            if (shim_d) closedir(shim_d);",
+                      "        }",
+                      "    }",
+                  ]
+                  add += "\n".join(B3) + "\n"
+              if add:
+                  s2 = s[:m.end()] + add + s[m.end():]
+                  open(p, "w", encoding="utf-8").write(s2)
+                  print("::notice::patch diagnostik berhasil diterapkan")
+
+          main()
+          PY
 
       - uses: actions/setup-java@v4
         with:
@@ -40,16 +164,16 @@ jobs:
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
 
       - name: Third-party sources
-        working-directory: src
+        working-directory: ${{ env.PROJ }}
         run: bash tools/setup.sh
 
       - name: Build APK
-        working-directory: src
+        working-directory: ${{ env.PROJ }}
         run: bash tools/build_apk.sh
 
       - uses: actions/upload-artifact@v4
         with:
           name: p3rport
-          path: src/build/*.apk
+          path: ${{ env.PROJ }}/build/*.apk
           if-no-files-found: error
           
