@@ -67,46 +67,136 @@ edit("tools/build_apk.sh", lambda s: s.replace("resonanceport.apk", "p3rport.apk
 
 # 7) SIGILL handler: log opcode, MRS -> emulate (Rt=0), anything else (except udf) -> patch to NOP and resume
 HANDLER = r"""
-// P3R: instrucción ilegal dentro de un módulo del juego (main/sdk/subsdk). MRS: se emula (Rt=0). PAC: RETA*->RET,
-// BRA*->BR, BLRA*->BLR. Otra: se reescribe a NOP y se sigue. udf (opcode 0x0000xxxx) es un trap deliberado del juego: no se salta (crash normal).
-std::atomic<int> g_sigill_total{0};
+// P3R: instrucción ilegal dentro de un módulo del juego (main/sdk/subsdk). Se traduce (RETAA/B->RET, BRA*->BR, BLRA*->BLR,
+// PAC/AUT/XPAC/BTI/SB->NOP), MRS se emula (Rt=0) y FRINT32/64 escalar se emula. udf (opcode 0x0000xxxx) es un trap
+// deliberado: no se salta. Varios hilos pueden caer en la misma instrucción a la vez: todo parche va bajo un mutex y una
+// tabla de direcciones ya parcheadas; un hilo que llega tarde solo reintenta (nunca vuelve a escribir sobre un RET ya puesto).
+struct SigillSlot {
+    uintptr_t pc;
+    uint32_t hits;
+};
+constexpr size_t kSigillSlots = size_t{1} << 16, kSigillMax = 49152;
+SigillSlot g_sigill_slots[kSigillSlots];
+size_t g_sigill_used = 0;
+pthread_mutex_t g_sigill_mutex = PTHREAD_MUTEX_INITIALIZER;
+std::atomic<int> g_sigill_total{0}, g_sigill_unknown_logged{0}, g_sigill_frint_logged{0};
+
+struct FpsimdCtx {  // = fpsimd_context de asm/sigcontext.h
+    uint32_t magic, size, fpsr, fpcr;
+    __uint128_t vregs[32];
+};
+
+FpsimdCtx* find_fpsimd(mcontext_t& mc) {
+    uint8_t* p = reinterpret_cast<uint8_t*>(mc.__reserved);
+    for (size_t off = 0; off + 8 <= sizeof mc.__reserved;) {
+        uint32_t magic, size;
+        memcpy(&magic, p + off, 4);
+        memcpy(&size, p + off + 4, 4);
+        if (magic == 0x46508001u) return reinterpret_cast<FpsimdCtx*>(p + off);
+        if (magic == 0 || size < 8) break;
+        off += size;
+    }
+    return nullptr;
+}
+
+// FRINT32Z/32X/64Z/64X escalar (ARMv8.5), single y double: redondea a un entero que quepa en 32/64 bits (fuera de rango o NaN: -2^N).
+bool emulate_frint(uint32_t op, mcontext_t& mc) {
+    const unsigned ftype = (op >> 22) & 3, rd = op & 31, rn = (op >> 5) & 31;
+    const bool is64 = (op >> 16) & 1, to_nearest = (op >> 15) & 1;
+    if (ftype > 1) return false;
+    FpsimdCtx* f = find_fpsimd(mc);
+    if (!f) return false;
+    double v;
+    if (ftype == 0) {
+        float x;
+        memcpy(&x, &f->vregs[rn], 4);
+        v = x;
+    } else {
+        memcpy(&v, &f->vregs[rn], 8);
+    }
+    const double lim = is64 ? 9223372036854775808.0 : 2147483648.0;
+    double r = to_nearest ? std::nearbyint(v) : std::trunc(v);
+    if (!(r >= -lim && r < lim)) r = -lim;
+    f->vregs[rd] = 0;
+    if (ftype == 0) {
+        const float x = static_cast<float>(r);
+        memcpy(&f->vregs[rd], &x, 4);
+    } else {
+        memcpy(&f->vregs[rd], &r, 8);
+    }
+    return true;
+}
+
+// Traducción de una instrucción de ARMv8.3-A+ que el CPU no tiene. nullptr: no la conozco (se reemplaza por NOP, con aviso).
+const char* classify_sigill(uint32_t op, uint32_t& repl) {
+    const uint32_t rn = (op >> 5) & 31;
+    repl = 0xd503201f;  // NOP: los punteros no están firmados, así que firmar/autenticar/quitar firma no cambia Xd
+    if (op == 0xd65f0bffu || op == 0xd65f0fffu) { repl = 0xd65f03c0u; return "RETAA/RETAB"; }
+    if ((op & 0xfffffc1fu) == 0xd61f081fu || (op & 0xfffffc1fu) == 0xd61f0c1fu) { repl = 0xd61f0000u | (rn << 5); return "BRAAZ/BRABZ"; }
+    if ((op & 0xfffff800u) == 0xd71f0800u) { repl = 0xd61f0000u | (rn << 5); return "BRAA/BRAB"; }
+    if ((op & 0xfffffc1fu) == 0xd63f081fu || (op & 0xfffffc1fu) == 0xd63f0c1fu) { repl = 0xd63f0000u | (rn << 5); return "BLRAAZ/BLRABZ"; }
+    if ((op & 0xfffff800u) == 0xd73f0800u) { repl = 0xd63f0000u | (rn << 5); return "BLRAA/BLRAB"; }
+    if ((op & 0xffffc000u) == 0xdac10000u) return "PAC/AUT registro";
+    if ((op & 0xfffffbe0u) == 0xdac143e0u) return "XPACI/XPACD";
+    if ((op & 0xfffff01fu) == 0xd503201fu && ((op >> 8) & 0xf) >= 1 && ((op >> 8) & 0xf) <= 3) return "hint PAC";
+    if ((op & 0xffffff3fu) == 0xd503241fu) return "BTI";
+    if (op == 0xd50330ffu) return "SB";
+    return nullptr;
+}
+
 bool handle_sigill(mcontext_t& mc) {
     const uintptr_t pc = mc.pc;
     const Module* mod = nullptr;
     for (const Module* m : registered_modules())
         if (m && m->contains(pc)) { mod = m; break; }
     if (!mod || (pc & 3)) return false;
-    const uint32_t op = *reinterpret_cast<const uint32_t*>(pc);
-    static uintptr_t last_pc = 0;
-    static int same_pc = 0;
-    same_pc = (pc == last_pc) ? same_pc + 1 : 0;
-    last_pc = pc;
+    const uint32_t op0 = *reinterpret_cast<const volatile uint32_t*>(pc);
+    if ((op0 >> 16) == 0) return false;  // udf: el crash normal imprime pc, lr y tid
     const int n = g_sigill_total.fetch_add(1);
-    if (n < 200)
-        fprintf(stdout, "[sigill] #%d %s+%#llx opcode %08x\n", n, mod->name.c_str(),
-                static_cast<unsigned long long>(pc - mod->addr(0)), op);
-    if ((op >> 16) == 0 || n >= 100000 || same_pc > 2) return false;  // udf, demasiados, o se repite tras el parche
-    if ((op & 0xFFF00000u) == 0xD5300000u) {  // MRS Xt, sysreg
-        const unsigned rt = op & 31;
+    const unsigned long long off = pc - mod->addr(0);
+    if ((op0 & 0xFFF00000u) == 0xD5300000u) {  // MRS Xt, sysreg
+        const unsigned rt = op0 & 31;
         if (rt != 31) mc.regs[rt] = 0;
         mc.pc = pc + 4;
+        if (n < 200) fprintf(stdout, "[sigill] #%d %s+%#llx MRS %08x (emulado, Rt=0)\n", n, mod->name.c_str(), off, op0);
         return true;
     }
-    // Pointer authentication (ARMv8.3) sin soporte en este CPU: los hints (PACIASP, BTI...) ya son NOP, pero las
-    // variantes que no son hint dan SIGILL. Sin firmar los punteros, la versión sin autenticar es equivalente.
-    uint32_t repl = 0xd503201f;  // NOP (PAC*/AUT*/XPAC*: el puntero no está firmado, Xd queda igual)
-    const uint32_t rn = (op >> 5) & 31;
-    if (op == 0xd65f0bffu || op == 0xd65f0fffu) repl = 0xd65f03c0u;  // RETAA/RETAB -> RET
-    else if ((op & 0xfffffc1fu) == 0xd61f081fu || (op & 0xfffffc1fu) == 0xd61f0c1fu || (op & 0xfffff800u) == 0xd71f0800u)
-        repl = 0xd61f0000u | (rn << 5);  // BRAAZ/BRABZ/BRAA/BRAB -> BR Rn
-    else if ((op & 0xfffffc1fu) == 0xd63f081fu || (op & 0xfffffc1fu) == 0xd63f0c1fu || (op & 0xfffff800u) == 0xd73f0800u)
-        repl = 0xd63f0000u | (rn << 5);  // BLRAAZ/BLRABZ/BLRAA/BLRAB -> BLR Rn
+    if ((op0 & 0xff3e7c00u) == 0x1e284000u) {  // FRINT32Z/32X/64Z/64X escalar
+        if (!emulate_frint(op0, mc)) return false;
+        mc.pc = pc + 4;
+        if (g_sigill_frint_logged.fetch_add(1) < 50)
+            fprintf(stdout, "[sigill] %s+%#llx FRINT32/64 %08x (emulado)\n", mod->name.c_str(), off, op0);
+        return true;
+    }
+    pthread_mutex_lock(&g_sigill_mutex);
+    size_t i = (pc >> 2) * 0x9E3779B1u & (kSigillSlots - 1);
+    while (g_sigill_slots[i].pc && g_sigill_slots[i].pc != pc) i = (i + 1) & (kSigillSlots - 1);
+    if (g_sigill_slots[i].pc == pc) {  // otro hilo ya la parcheó: solo se reintenta (sin escribir otra vez)
+        const bool retry = ++g_sigill_slots[i].hits <= 64;
+        pthread_mutex_unlock(&g_sigill_mutex);
+        __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+        return retry;
+    }
+    if (g_sigill_used >= kSigillMax) { pthread_mutex_unlock(&g_sigill_mutex); return false; }
+    const uint32_t op = *reinterpret_cast<const volatile uint32_t*>(pc);  // otra vez, ya con el mutex
+    uint32_t repl;
+    const char* kind = classify_sigill(op, repl);
     void* page = reinterpret_cast<void*>(pc & ~uintptr_t{0xFFF});
-    if (mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
+    if (mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) { pthread_mutex_unlock(&g_sigill_mutex); return false; }
     *reinterpret_cast<uint32_t*>(pc) = repl;
     __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
     mprotect(page, 4096, PROT_READ | PROT_EXEC);
-    return true;  // se reanuda en el mismo pc, ya NOP
+    g_sigill_slots[i] = {pc, 0};
+    const size_t used = ++g_sigill_used;
+    pthread_mutex_unlock(&g_sigill_mutex);
+    if (!kind) {
+        if (g_sigill_unknown_logged.fetch_add(1) < 500)
+            fprintf(stdout, "[sigill] DESCONOCIDA %s+%#llx opcode %08x -> NOP (puede ser incorrecto)\n", mod->name.c_str(), off, op);
+    } else if (n < 200) {
+        fprintf(stdout, "[sigill] #%d %s+%#llx %s %08x -> %08x\n", n, mod->name.c_str(), off, kind, op, repl);
+    }
+    if (used % 4096 == 0) fprintf(stdout, "[sigill] %zu instrucciones parcheadas\n", used);
+    return true;  // se reanuda en el mismo pc, ya parcheado
 }
 
 """
@@ -118,6 +208,7 @@ def crash(s):
     if a not in s or b not in s or i not in s: return None
     s = s.replace(i, i + '#include "loader/nso.h"\n', 1)
     s = s.replace(a, HANDLER.strip("\n") + "\n\n" + a, 1)
+    if "#include <cmath>" not in s: s = s.replace("#include <cstring>\n", "#include <cmath>\n#include <cstring>\n", 1)
     return s.replace(b, b + "    if (sig == SIGILL && handle_sigill(mc)) return;\n", 1)
 edit("runtime/src/loader/crash.cpp", crash, "SIGILL handler")
 
