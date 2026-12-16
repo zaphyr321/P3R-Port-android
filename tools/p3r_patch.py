@@ -322,5 +322,56 @@ def builder(s):
     return s.replace(a, a + BUILDER, 1) if a in s else None
 edit("runtime/src/nnsdk/nvn/program.cpp", builder, "NVNprogramBuilder family")
 
+# 10) More evidence at a bad jump: stale frame below sp, code of the BL targets found in the stack, fixed window main+0x1f81da0
+DUMPHELP = r"""void dump_words(FILE* out, const char* label, uintptr_t addr, size_t words) {
+    fprintf(out, "DUMP %s %#llx:\n", label, static_cast<unsigned long long>(addr));
+    for (size_t i = 0; i < words; i += 8) {
+        if (!readable(addr + i * 4) || !readable(addr + i * 4 + 31)) { fprintf(out, "  <no legible>\n"); break; }
+        const auto* c = reinterpret_cast<const uint32_t*>(addr + i * 4);
+        fprintf(out, "  +%04zx:", i * 4);
+        for (size_t k = 0; k < 8 && i + k < words; k++) fprintf(out, " %08x", c[k]);
+        fprintf(out, "\n");
+    }
+}
+
+"""
+DUMPUSE = r"""    if (sig == SIGSEGV && reinterpret_cast<uint64_t>(info->si_addr) == mc.pc && readable(mc.sp - 8 * 48) && readable(mc.sp + 8 * 63)) {
+        const auto* b = reinterpret_cast<const uint64_t*>(mc.sp - 8 * 48);  // el marco del que acaba de volver: los datos siguen ahí
+        fprintf(out, "Memoria bajo sp (indices negativos):\n");
+        for (int i = 0; i < 48; i++) {
+            bool in_mod = false;
+            for (const Module* m : registered_modules()) if (m && m->contains(b[i])) in_mod = true;
+            fprintf(out, "  sp[%3d] %016llx%s%s\n", i - 48, static_cast<unsigned long long>(b[i]), in_mod ? " * " : "",
+                    in_mod ? describe_addr(b[i]).c_str() : "");
+        }
+        const auto* w = reinterpret_cast<const uint64_t*>(mc.sp);
+        int dumped = 0;
+        for (int i = 0; i < 64 && dumped < 6; i++) {  // destino de cada BL que dejó una dirección de retorno en la pila
+            bool in_mod = false;
+            for (const Module* m : registered_modules()) if (m && m->contains(w[i])) in_mod = true;
+            if (!in_mod || !readable(w[i] - 4)) continue;
+            const uint32_t op = *reinterpret_cast<const uint32_t*>(w[i] - 4);
+            if ((op >> 26) != 0x25) continue;
+            const int64_t imm = static_cast<int32_t>(op << 6) >> 6;
+            const uintptr_t target = w[i] - 4 + static_cast<uintptr_t>(imm * 4);
+            char label[64];
+            snprintf(label, sizeof label, "destino BL de sp[%d]", i);
+            dump_words(out, label, target, 64);
+            dumped++;
+        }
+        for (const Module* m : registered_modules())
+            if (m && m->name == "main" && m->contains(m->addr(0x1f81da0 + 0x400)))
+                dump_words(out, "main+0x1f81da0", m->addr(0x1f81da0), 256);
+    }
+"""
+def dumps(s):
+    if "dump_words(" in s: return s
+    a = "std::atomic<uint64_t> g_watch_page{0};"
+    b = '    fprintf(out, "Backtrace (cadena de x29):\\n");\n'
+    if a not in s or b not in s: return None
+    s = s.replace(a, DUMPHELP + a, 1)
+    return s.replace(b, DUMPUSE + b, 1)
+edit("runtime/src/loader/crash.cpp", dumps, "stale-frame and BL-target dumps")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
