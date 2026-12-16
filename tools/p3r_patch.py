@@ -446,5 +446,39 @@ def gotlog(s):
     return s
 edit("runtime/src/loader/nso.cpp", gotlog, "GOT symbol log")
 
+# 13) NVNtextureView is only <=16 bytes in NVN2 (the game keeps it in a 16-byte stack slot next to its saved x29/x30);
+# nvnTextureViewSetDefaults wrote our 28-byte TextureViewDesc and zeroed the saved frame record. Shrink it to 15 bytes.
+def view_struct(s):
+    if "int8_t base_level, levels;" in s: return s
+    old = re.search(r"struct TextureViewDesc \{.*?\};\nstatic_assert\(sizeof\(TextureViewDesc\) <= 40\);", s, re.S)
+    if not old: return None
+    new = ("struct TextureViewDesc {\n"
+           "    // NVN2: el struct del juego mide como mucho 16 bytes (en NVN de Switch 1 eran 40).\n"
+           "    uint8_t flags;\n"
+           "    uint8_t depth_stencil_mode;\n"
+           "    int8_t base_level, levels;\n"
+           "    int16_t base_layer, layers;\n"
+           "    uint16_t format;\n"
+           "    uint8_t target;\n"
+           "    uint8_t swizzle[4];\n"
+           "};\n"
+           "static_assert(sizeof(TextureViewDesc) <= 16);")
+    return s[:old.start()] + new + s[old.end():]
+edit("runtime/src/nnsdk/nvn/objects.h", view_struct, "TextureViewDesc <= 16 bytes")
+def view_setters(s):
+    if "std::clamp(count, -128, 127)" in s: return s
+    a = "    v->base_level = base, v->levels = count;\n"
+    b = "    v->base_layer = base, v->layers = count;\n"
+    if a not in s or b not in s: return None
+    s = s.replace(a, "    v->base_level = static_cast<int8_t>(std::clamp(base, -128, 127)), v->levels = static_cast<int8_t>(std::clamp(count, -128, 127));\n", 1)
+    return s.replace(b, "    v->base_layer = static_cast<int16_t>(std::clamp(base, -32768, 32767)), v->layers = static_cast<int16_t>(std::clamp(count, -32768, 32767));\n", 1)
+edit("runtime/src/nnsdk/nvn/texture.cpp", view_setters, "TextureView setters clamp")
+
+def view_minmax(s):
+    a = "static_cast<uint32_t>(std::max(v.base_layer, 0))"
+    if a not in s: return s if "std::max<int>(v.base_layer, 0)" in s else None
+    return s.replace(a, "static_cast<uint32_t>(std::max<int>(v.base_layer, 0))", 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", view_minmax, "std::max with int16 base_layer")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
