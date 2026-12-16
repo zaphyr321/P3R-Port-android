@@ -127,12 +127,23 @@ STACKSCAN = r"""    if (sig == SIGSEGV && reinterpret_cast<uint64_t>(info->si_ad
                 static_cast<unsigned long long>(mc.pc), static_cast<unsigned long long>(mc.regs[30]));
         if (readable(mc.sp) && readable(mc.sp + 8 * 63)) {
             const auto* w = reinterpret_cast<const uint64_t*>(mc.sp);
+            int shown = 0;
             for (int i = 0; i < 64; i++) {
                 bool in_mod = false;
                 for (const Module* m : registered_modules()) if (m && m->contains(w[i])) in_mod = true;
                 fprintf(out, "  sp[%2d] %016llx%s%s\n", i, static_cast<unsigned long long>(w[i]), in_mod ? " * " : "",
                         in_mod ? describe_addr(w[i]).c_str() : "");
+                if (in_mod && shown < 12 && readable(w[i] - 16)) {  // la llamada que dejó esa dirección de retorno (BLR/BL) va justo antes
+                    const auto* c = reinterpret_cast<const uint32_t*>(w[i] - 16);
+                    fprintf(out, "      código antes: %08x %08x %08x %08x\n", c[0], c[1], c[2], c[3]);
+                    shown++;
+                }
             }
+        }
+        for (const Module* m : registered_modules()) {  // ventana fija pedida: main+0x1f9fb90..0x1f9fba4
+            if (!m || m->name != "main" || !m->contains(m->addr(0x1f9fba8)) || !readable(m->addr(0x1f9fb90))) continue;
+            const auto* c = reinterpret_cast<const uint32_t*>(m->addr(0x1f9fb90));
+            fprintf(out, "código main+0x1f9fb90: %08x %08x %08x %08x %08x %08x\n", c[0], c[1], c[2], c[3], c[4], c[5]);
         }
     }
 """
@@ -152,6 +163,73 @@ def procs(s):
     b = ("    if (it == implemented().end()) NVN_LOG(\"proc NVN sin implementar (stub): %s\\n\", name);\n" + a)
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/procs.cpp", procs, "log unimplemented NVN procs")
+
+# 9) NVNprogramBuilder (NVN2): forwards to the existing nvnProgramInitialize / nvnProgramSetShaders
+BUILDER = r"""
+namespace {
+// NVNprogramBuilder es opaco; se guarda solo esto (40 bytes: cabe en cualquier tamaño razonable del builder).
+// Los shaders se guardan por puntero (el juego los mantiene hasta InitializeFromBuilder).
+struct ProgramBuilder {
+    void* device;
+    const ShaderData* shaders;
+    int count;
+    int sample_shading;
+    const void* const* linkage;
+    int linkage_count;
+};
+static_assert(sizeof(ProgramBuilder) <= 48);
+}  // namespace
+
+extern "C" {
+void nvnProgramBuilderSetDefaults(ProgramBuilder* b) { memset(b, 0, sizeof *b); }
+void nvnProgramBuilderSetDevice(ProgramBuilder* b, void* device) { b->device = device; }
+void* nvnProgramBuilderGetDevice(const ProgramBuilder* b) { return b->device; }
+void nvnProgramBuilderSetSampleShading(ProgramBuilder* b, int mode) { b->sample_shading = mode; }
+int nvnProgramBuilderGetSampleShading(const ProgramBuilder* b) { return b->sample_shading; }
+void nvnProgramBuilderSetShaders(ProgramBuilder* b, int count, const ShaderData* stages) {
+    static std::atomic<int> logged{0};
+    if (nvn::first_times(logged, 4)) NVN_LOG("nvnProgramBuilderSetShaders: %d etapas en %p\n", count, static_cast<const void*>(stages));
+    b->shaders = stages;
+    b->count = count;
+}
+const ShaderData* nvnProgramBuilderGetShaders(const ProgramBuilder* b) { return b->shaders; }
+int nvnProgramBuilderGetShaderCount(const ProgramBuilder* b) { return b->count; }
+void nvnProgramBuilderSetSubroutineLinkage(ProgramBuilder* b, int count, const void* const* maps) {
+    b->linkage = maps;
+    b->linkage_count = count;
+}
+const void* const* nvnProgramBuilderGetSubroutineLinkage(const ProgramBuilder* b) { return b->linkage; }
+int nvnProgramBuilderGetSubroutineLinkageCount(const ProgramBuilder* b) { return b->linkage_count; }
+nvn::Boolean nvnProgramInitializeFromBuilder(void* program, const ProgramBuilder* b) {
+    static std::atomic<int> logged{0};
+    if (nvn::first_times(logged, 4)) NVN_LOG("nvnProgramInitializeFromBuilder: programa %p, %d etapas\n", program, b ? b->count : -1);
+    if (!b) return 0;
+    nvnProgramInitialize(program, b->device);
+    if (b->sample_shading) nvnProgramSetSampleShading(program, b->sample_shading);
+    if (b->count > 0 && b->shaders && !nvnProgramSetShaders(program, b->count, b->shaders)) return 0;
+    if (b->linkage_count > 0) nvnProgramSetSubroutineLinkage(program, b->linkage_count, b->linkage);
+    return 1;
+}
+}  // extern "C"
+
+NVN_PROC(nvnProgramBuilderSetDefaults);
+NVN_PROC(nvnProgramBuilderSetDevice);
+NVN_PROC(nvnProgramBuilderGetDevice);
+NVN_PROC(nvnProgramBuilderSetSampleShading);
+NVN_PROC(nvnProgramBuilderGetSampleShading);
+NVN_PROC(nvnProgramBuilderSetShaders);
+NVN_PROC(nvnProgramBuilderGetShaders);
+NVN_PROC(nvnProgramBuilderGetShaderCount);
+NVN_PROC(nvnProgramBuilderSetSubroutineLinkage);
+NVN_PROC(nvnProgramBuilderGetSubroutineLinkage);
+NVN_PROC(nvnProgramBuilderGetSubroutineLinkageCount);
+NVN_PROC(nvnProgramInitializeFromBuilder);
+"""
+def builder(s):
+    if "nvnProgramBuilderSetShaders" in s: return s
+    a = "NVN_PROC(nvnProgramSetSampleShading);\n"
+    return s.replace(a, a + BUILDER, 1) if a in s else None
+edit("runtime/src/nnsdk/nvn/program.cpp", builder, "NVNprogramBuilder family")
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
