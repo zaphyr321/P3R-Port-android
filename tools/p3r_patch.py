@@ -65,5 +65,52 @@ for sh in ("tools/apk.sh", "tools/datos.sh"):
     edit(sh, lambda s: s.replace(PKG_OLD, PKG_NEW) if PKG_OLD in s or PKG_NEW in s else None, sh)
 edit("tools/build_apk.sh", lambda s: s.replace("resonanceport.apk", "p3rport.apk") if "resonanceport.apk" in s or "p3rport.apk" in s else None, "apk name")
 
+# 7) SIGILL handler: log opcode, MRS -> emulate (Rt=0), anything else (except udf) -> patch to NOP and resume
+HANDLER = r"""
+// P3R: instrucción ilegal dentro de un módulo del juego (main/sdk/subsdk). MRS: se emula (Rt=0). Otra: se
+// reescribe a NOP y se sigue. udf (opcode 0x0000xxxx) es un trap deliberado del juego: no se salta (crash normal).
+std::atomic<int> g_sigill_total{0};
+bool handle_sigill(mcontext_t& mc) {
+    const uintptr_t pc = mc.pc;
+    const Module* mod = nullptr;
+    for (const Module* m : registered_modules())
+        if (m && m->contains(pc)) { mod = m; break; }
+    if (!mod || (pc & 3)) return false;
+    const uint32_t op = *reinterpret_cast<const uint32_t*>(pc);
+    static uintptr_t last_pc = 0;
+    static int same_pc = 0;
+    same_pc = (pc == last_pc) ? same_pc + 1 : 0;
+    last_pc = pc;
+    const int n = g_sigill_total.fetch_add(1);
+    if (n < 200)
+        fprintf(stdout, "[sigill] #%d %s+%#llx opcode %08x\n", n, mod->name.c_str(),
+                static_cast<unsigned long long>(pc - mod->addr(0)), op);
+    if ((op >> 16) == 0 || n >= 100000 || same_pc > 2) return false;  // udf, demasiados, o se repite tras el parche
+    if ((op & 0xFFF00000u) == 0xD5300000u) {  // MRS Xt, sysreg
+        const unsigned rt = op & 31;
+        if (rt != 31) mc.regs[rt] = 0;
+        mc.pc = pc + 4;
+        return true;
+    }
+    void* page = reinterpret_cast<void*>(pc & ~uintptr_t{0xFFF});
+    if (mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
+    *reinterpret_cast<uint32_t*>(pc) = 0xd503201f;  // NOP
+    __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+    mprotect(page, 4096, PROT_READ | PROT_EXEC);
+    return true;  // se reanuda en el mismo pc, ya NOP
+}
+
+"""
+def crash(s):
+    if "handle_sigill" in s: return s
+    a = "std::atomic<uint64_t> g_watch_page{0};"
+    b = "    auto& mc = static_cast<ucontext_t*>(ctx)->uc_mcontext;\n"
+    i = '#include "loader/imports.h"\n'
+    if a not in s or b not in s or i not in s: return None
+    s = s.replace(i, i + '#include "loader/nso.h"\n', 1)
+    s = s.replace(a, HANDLER.strip("\n") + "\n\n" + a, 1)
+    return s.replace(b, b + "    if (sig == SIGILL && handle_sigill(mc)) return;\n", 1)
+edit("runtime/src/loader/crash.cpp", crash, "SIGILL handler")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
