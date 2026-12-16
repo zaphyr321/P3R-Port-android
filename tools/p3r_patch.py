@@ -75,7 +75,7 @@ struct SigillSlot {
     uintptr_t pc;
     uint32_t hits;
 };
-constexpr size_t kSigillSlots = size_t{1} << 16, kSigillMax = 49152;
+constexpr size_t kSigillSlots = size_t{1} << 20, kSigillMax = 700000;  // main es de 151 MB: pasó de 49152 sitios
 SigillSlot g_sigill_slots[kSigillSlots];
 size_t g_sigill_used = 0;
 pthread_mutex_t g_sigill_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -479,6 +479,17 @@ def view_minmax(s):
     if a not in s: return s if "std::max<int>(v.base_layer, 0)" in s else None
     return s.replace(a, "static_cast<uint32_t>(std::max<int>(v.base_layer, 0))", 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", view_minmax, "std::max with int16 base_layer")
+
+# 14) libm: floor/truncf/fmaxf... were not in the host symbol table, so they became stubs returning 0 (UE calls them constantly)
+def libm(s):
+    if "S(truncf)" in s: return s
+    a = "    S(sinh), S(sinhf), S(sqrt), S(sqrtf), S(tan), S(tanf), S(tanh), S(tanhf),\n"
+    if a not in s: return None
+    names = ("floor ceil trunc truncf round roundf fmax fmaxf fmin fminf fabs copysign copysignf rint rintf nearbyint lround "
+             "lroundf llround llroundf lrint lrintf llrint llrintf fdim fdimf remainder remainderf fma fmaf expm1 expm1f log1p "
+             "log1pf ilogb scalbnf scalbln scalblnf logbf tgamma tgammaf lgamma lgammaf sincos sincosf").split()
+    return s.replace(a, a + "    " + ", ".join(f"S({n})" for n in names) + ",\n", 1)
+edit("runtime/src/loader/host_symbols.c", libm, "libm host symbols")
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
