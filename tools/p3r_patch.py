@@ -487,7 +487,7 @@ def libm(s):
     if a not in s: return None
     names = ("floor ceil trunc truncf round roundf fmax fmaxf fmin fminf fabs copysign copysignf rint rintf nearbyint lround "
              "lroundf llround llroundf lrint lrintf llrint llrintf fdim fdimf remainder remainderf fma fmaf expm1 expm1f log1p "
-             "log1pf ilogb scalbnf scalbln scalblnf logbf tgamma tgammaf lgamma lgammaf sincos sincosf").split()
+             "log1pf ilogb scalbnf scalbln scalblnf logbf tgamma tgammaf lgamma lgammaf").split()
     return s.replace(a, a + "    " + ", ".join(f"S({n})" for n in names) + ",\n", 1)
 edit("runtime/src/loader/host_symbols.c", libm, "libm host symbols")
 
