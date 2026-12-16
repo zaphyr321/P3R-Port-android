@@ -67,8 +67,8 @@ edit("tools/build_apk.sh", lambda s: s.replace("resonanceport.apk", "p3rport.apk
 
 # 7) SIGILL handler: log opcode, MRS -> emulate (Rt=0), anything else (except udf) -> patch to NOP and resume
 HANDLER = r"""
-// P3R: instrucción ilegal dentro de un módulo del juego (main/sdk/subsdk). MRS: se emula (Rt=0). Otra: se
-// reescribe a NOP y se sigue. udf (opcode 0x0000xxxx) es un trap deliberado del juego: no se salta (crash normal).
+// P3R: instrucción ilegal dentro de un módulo del juego (main/sdk/subsdk). MRS: se emula (Rt=0). PAC: RETA*->RET,
+// BRA*->BR, BLRA*->BLR. Otra: se reescribe a NOP y se sigue. udf (opcode 0x0000xxxx) es un trap deliberado del juego: no se salta (crash normal).
 std::atomic<int> g_sigill_total{0};
 bool handle_sigill(mcontext_t& mc) {
     const uintptr_t pc = mc.pc;
@@ -92,9 +92,18 @@ bool handle_sigill(mcontext_t& mc) {
         mc.pc = pc + 4;
         return true;
     }
+    // Pointer authentication (ARMv8.3) sin soporte en este CPU: los hints (PACIASP, BTI...) ya son NOP, pero las
+    // variantes que no son hint dan SIGILL. Sin firmar los punteros, la versión sin autenticar es equivalente.
+    uint32_t repl = 0xd503201f;  // NOP (PAC*/AUT*/XPAC*: el puntero no está firmado, Xd queda igual)
+    const uint32_t rn = (op >> 5) & 31;
+    if (op == 0xd65f0bffu || op == 0xd65f0fffu) repl = 0xd65f03c0u;  // RETAA/RETAB -> RET
+    else if ((op & 0xfffffc1fu) == 0xd61f081fu || (op & 0xfffffc1fu) == 0xd61f0c1fu || (op & 0xfffff800u) == 0xd71f0800u)
+        repl = 0xd61f0000u | (rn << 5);  // BRAAZ/BRABZ/BRAA/BRAB -> BR Rn
+    else if ((op & 0xfffffc1fu) == 0xd63f081fu || (op & 0xfffffc1fu) == 0xd63f0c1fu || (op & 0xfffff800u) == 0xd73f0800u)
+        repl = 0xd63f0000u | (rn << 5);  // BLRAAZ/BLRABZ/BLRAA/BLRAB -> BLR Rn
     void* page = reinterpret_cast<void*>(pc & ~uintptr_t{0xFFF});
     if (mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
-    *reinterpret_cast<uint32_t*>(pc) = 0xd503201f;  // NOP
+    *reinterpret_cast<uint32_t*>(pc) = repl;
     __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
     mprotect(page, 4096, PROT_READ | PROT_EXEC);
     return true;  // se reanuda en el mismo pc, ya NOP
