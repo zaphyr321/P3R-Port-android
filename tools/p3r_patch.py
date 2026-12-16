@@ -373,5 +373,56 @@ def dumps(s):
     return s.replace(b, DUMPUSE + b, 1)
 edit("runtime/src/loader/crash.cpp", dumps, "stale-frame and BL-target dumps")
 
+# 11) Evidence + guarded recovery for the RHIThread task loop (main+0x1f81da0): its vtable[0] callee returns with a
+# corrupted frame record {x29=0, x30=0x7900000000}. Dump the current task and resume after the blr (main+0x1f81e34).
+RECOVER = r"""std::atomic<int> g_recover_count{0};
+bool try_recover_bad_jump(mcontext_t& mc, siginfo_t* info) {
+    if (reinterpret_cast<uint64_t>(info->si_addr) != mc.pc || (mc.pc & 0xffffffffull) != 0 || mc.regs[30] != mc.pc) return false;
+    for (const Module* m : registered_modules()) {
+        if (!m || m->name != "main" || !m->contains(m->addr(0x84a7c88))) continue;
+        const uintptr_t blr = m->addr(0x1f81e34);
+        if (*reinterpret_cast<const uint32_t*>(blr) != 0xd63f0100u) return false;  // no es el main conocido
+        if (!readable(mc.sp + 0x38) || !m->contains(*reinterpret_cast<const uint64_t*>(mc.sp + 0x38))) return false;  // sp no es el marco de A
+        const int n = g_recover_count.fetch_add(1);
+        if (n >= 2000) return false;
+        if (n < 3) {
+            const uint64_t cur = *reinterpret_cast<const uint64_t*>(m->addr(0x84a7c80));  // tarea en curso (guardada por A)
+            fprintf(stdout, "[recuperar] #%d salto a %#llx: tarea en curso %#llx\n", n, static_cast<unsigned long long>(mc.pc),
+                    static_cast<unsigned long long>(cur));
+            if (cur && readable(cur) && readable(cur + 63)) {
+                const auto* o = reinterpret_cast<const uint64_t*>(cur);
+                fprintf(stdout, "  tarea: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+                        (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2], (unsigned long long)o[3],
+                        (unsigned long long)o[4], (unsigned long long)o[5], (unsigned long long)o[6], (unsigned long long)o[7]);
+                if (readable(o[0]) && readable(o[0] + 63)) {
+                    const auto* v = reinterpret_cast<const uint64_t*>(o[0]);
+                    fprintf(stdout, "  vtable %#llx: %016llx %016llx %016llx %016llx\n", (unsigned long long)o[0],
+                            (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3]);
+                    fprintf(stdout, "  vtable[0] = %s\n", describe_addr(v[0]).c_str());
+                    dump_words(stdout, "vtable[0] (callee que devolvió mal)", v[0], 96);
+                }
+            }
+            fflush(stdout);
+        } else if (n % 100 == 0) {
+            fprintf(stdout, "[recuperar] #%d\n", n);
+        }
+        mc.regs[29] = mc.sp + 0x30;  // el fp de A
+        mc.regs[30] = blr + 4;
+        mc.pc = blr + 4;  // sigue después del blr: A hace mov x0,x22 y pasa a la tarea siguiente
+        return true;
+    }
+    return false;
+}
+
+"""
+def recover(s):
+    if "try_recover_bad_jump" in s: return s
+    a = "std::atomic<uint64_t> g_watch_page{0};"
+    b = "    if (sig == SIGILL && handle_sigill(mc)) return;\n"
+    if a not in s or b not in s or "void dump_words(" not in s: return None
+    s = s.replace(a, RECOVER + a, 1)
+    return s.replace(b, b + "    if (sig == SIGSEGV && try_recover_bad_jump(mc, info)) return;\n", 1)
+edit("runtime/src/loader/crash.cpp", recover, "task-loop recovery + task dump")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
