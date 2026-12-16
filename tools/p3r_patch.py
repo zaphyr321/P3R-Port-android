@@ -424,5 +424,19 @@ def recover(s):
     return s.replace(b, b + "    if (sig == SIGSEGV && try_recover_bad_jump(mc, info)) return;\n", 1)
 edit("runtime/src/loader/crash.cpp", recover, "task-loop recovery + task dump")
 
+# 12) Name the symbols behind the GOT slots used by the function at main+0x4033214 (a 16-byte stack object is built by an
+# import that seems to write 28 bytes: it zeroes the saved x29 and the low half of x30 just above it)
+def gotlog(s):
+    if "[got] main+" in s: return s
+    a = "        auto* where = reinterpret_cast<uint64_t*>(mod.base + r.offset);\n"
+    if a not in s: return None
+    b = ('        if (mod.name == "main" && (r.offset == 0x862e400 || r.offset == 0x862e408 || r.offset == 0x862ecb8))\n'
+         '            fprintf(stdout, "[got] main+%#llx = %s (%s)\\n", static_cast<unsigned long long>(r.offset), mod.symbols[sym].name.c_str(),\n'
+         '                    mod.symbols[sym].defined() ? "del propio juego" : "import");\n')
+    s = s.replace(a, a + b, 1)
+    if "#include <cstdio>" not in s: s = s.replace("#include <cstring>\n", "#include <cstdio>\n#include <cstring>\n", 1)
+    return s
+edit("runtime/src/loader/nso.cpp", gotlog, "GOT symbol log")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
