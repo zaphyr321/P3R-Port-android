@@ -389,6 +389,13 @@ bool try_recover_bad_jump(mcontext_t& mc, siginfo_t* info) {
             const uint64_t cur = *reinterpret_cast<const uint64_t*>(m->addr(0x84a7c80));  // tarea en curso (guardada por A)
             fprintf(stdout, "[recuperar] #%d salto a %#llx: tarea en curso %#llx\n", n, static_cast<unsigned long long>(mc.pc),
                     static_cast<unsigned long long>(cur));
+            for (const uint64_t off : {0x862e400ull, 0x862e408ull, 0x862ecb8ull}) {  // GOT usada por main+0x4033214
+                const uint64_t v = *reinterpret_cast<const uint64_t*>(m->addr(off));
+                Dl_info di{};
+                const char* nm = (v && dladdr(reinterpret_cast<void*>(v), &di) && di.dli_sname) ? di.dli_sname : "?";
+                fprintf(stdout, "  GOT main+%#llx = %#llx %s dladdr=%s\n", static_cast<unsigned long long>(off),
+                        static_cast<unsigned long long>(v), describe_addr(v).c_str(), nm);
+            }
             if (cur && readable(cur) && readable(cur + 63)) {
                 const auto* o = reinterpret_cast<const uint64_t*>(cur);
                 fprintf(stdout, "  tarea: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
@@ -417,6 +424,7 @@ bool try_recover_bad_jump(mcontext_t& mc, siginfo_t* info) {
 """
 def recover(s):
     if "try_recover_bad_jump" in s: return s
+    if "#include <dlfcn.h>" not in s: s = s.replace("#include <cmath>\n", "#include <cmath>\n#include <dlfcn.h>\n", 1) if "#include <cmath>" in s else s.replace("#include <cstring>\n", "#include <cstring>\n#include <dlfcn.h>\n", 1)
     a = "std::atomic<uint64_t> g_watch_page{0};"
     b = "    if (sig == SIGILL && handle_sigill(mc)) return;\n"
     if a not in s or b not in s or "void dump_words(" not in s: return None
