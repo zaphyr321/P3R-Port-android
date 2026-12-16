@@ -174,6 +174,10 @@ jobs:
         working-directory: ${{ env.PROJ }}
         run: bash tools/setup.sh
 
+      - name: Patch P3R (Title ID, nama, RomFS, RAM)
+        working-directory: ${{ env.PROJ }}
+        run: python3 "$GITHUB_WORKSPACE/tools/p3r_patch.py" .
+
       - name: Build APK
         working-directory: ${{ env.PROJ }}
         run: bash tools/build_apk.sh
