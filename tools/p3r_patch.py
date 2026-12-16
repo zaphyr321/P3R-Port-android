@@ -121,5 +121,37 @@ def crash(s):
     return s.replace(b, b + "    if (sig == SIGILL && handle_sigill(mc)) return;\n", 1)
 edit("runtime/src/loader/crash.cpp", crash, "SIGILL handler")
 
+# 8) Diagnostics for jumps to bad addresses: stack scan on instruction-fetch faults; log unimplemented NVN procs
+STACKSCAN = r"""    if (sig == SIGSEGV && reinterpret_cast<uint64_t>(info->si_addr) == mc.pc) {  // salto a una dirección inválida
+        fprintf(out, "SALTO A DIRECCIÓN INVÁLIDA %#llx (x30 %#llx). Pila desde sp (* = dentro de un módulo del juego):\n",
+                static_cast<unsigned long long>(mc.pc), static_cast<unsigned long long>(mc.regs[30]));
+        if (readable(mc.sp) && readable(mc.sp + 8 * 63)) {
+            const auto* w = reinterpret_cast<const uint64_t*>(mc.sp);
+            for (int i = 0; i < 64; i++) {
+                bool in_mod = false;
+                for (const Module* m : registered_modules()) if (m && m->contains(w[i])) in_mod = true;
+                fprintf(out, "  sp[%2d] %016llx%s%s\n", i, static_cast<unsigned long long>(w[i]), in_mod ? " * " : "",
+                        in_mod ? describe_addr(w[i]).c_str() : "");
+            }
+        }
+    }
+"""
+def crash2(s):
+    if "SALTO A DIRECCIÓN INVÁLIDA" in s: return s
+    a = '    fprintf(out, "Backtrace (cadena de x29):\\n");\n'
+    i = '#include "loader/imports.h"\n'
+    if a not in s or i not in s: return None
+    if '#include "loader/nso.h"' not in s: s = s.replace(i, i + '#include "loader/nso.h"\n', 1)
+    return s.replace(a, STACKSCAN + a, 1)
+edit("runtime/src/loader/crash.cpp", crash2, "stack scan on bad jump")
+def procs(s):
+    if "proc NVN sin implementar" in s: return s
+    a = "    void* fn = it != implemented().end() ? it->second : nnsdk::host().make_stub(name, stub_result(name));\\n"
+    a = a.replace("\\n", "\n")
+    if a not in s: return None
+    b = ("    if (it == implemented().end()) NVN_LOG(\"proc NVN sin implementar (stub): %s\\n\", name);\n" + a)
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/procs.cpp", procs, "log unimplemented NVN procs")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
