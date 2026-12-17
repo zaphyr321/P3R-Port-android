@@ -572,6 +572,49 @@ def setdiag(s):
     return s.replace(a, head + SETDIAG + "    for (nvn::ProgramStage& s : p->stages) {", 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", setdiag, "SetShaders raw diag")
 
+# 19) NVN2 copies the shader code inside nvnProgramSetShaders: the game reuses ONE staging address for every program (all 46
+# rejected shaders had code=pool+0x19b00). Snapshot the code there; its size is control+0x40 (code incl. NOP padding). Also dump
+# every distinct snapshot (code + 0x830 bytes of control) to <datos>/shaders/sh_<hash>.* for the offline SM86 translator.
+SNAP = r"""        {
+            uint64_t snap = stages[k].code;
+            uint32_t csz = 0;
+            if (stages[k].control) memcpy(&csz, static_cast<const uint8_t*>(stages[k].control) + 0x40, 4);
+            if (csz >= 16 && csz <= (4u << 20) && snap) {
+                auto* buf = new uint8_t[csz];
+                if (safe_copy(buf, reinterpret_cast<const void*>(snap), csz) == csz) {
+                    p->stages[k].code_size = csz;
+                    snap = reinterpret_cast<uint64_t>(buf);
+                    uint64_t hh = 0xcbf29ce484222325ULL;
+                    for (uint32_t i = 0; i < csz; i++) hh = (hh ^ buf[i]) * 0x100000001b3ULL;
+                    static std::mutex dm;
+                    static std::unordered_set<uint64_t> seen;
+                    static int dumped = 0;
+                    std::lock_guard<std::mutex> lk(dm);
+                    if (seen.insert(hh).second && dumped < 8000) {
+                        dumped++;
+                        const char* dd = getenv("NIER_DATA");
+                        std::string dir = std::string(dd ? dd : "/sdcard/NieR") + "/shaders";
+                        mkdir(dir.c_str(), 0775);
+                        char nm[64];
+                        snprintf(nm, sizeof nm, "/sh_%016llx", static_cast<unsigned long long>(hh));
+                        if (FILE* f = fopen((dir + nm + ".code").c_str(), "wb")) { fwrite(buf, 1, csz, f); fclose(f); }
+                        std::vector<uint8_t> cb(0x830);
+                        size_t got = stages[k].control ? safe_copy(cb.data(), stages[k].control, cb.size()) : 0;
+                        if (FILE* f = fopen((dir + nm + ".ctrl").c_str(), "wb")) { fwrite(cb.data(), 1, got, f); fclose(f); }
+                        if (dumped <= 3 || dumped % 100 == 0) NVN_LOG("shader volcado #%d sh_%016llx (%u bytes) en %s\n", dumped, static_cast<unsigned long long>(hh), csz, dir.c_str());
+                    }
+                }
+            }
+            p->stages[k].code = snap;
+        }
+"""
+def snapedit(s):
+    if "shader volcado #" in s: return s
+    a = "        p->stages[k].code = stages[k].code;\n"
+    if a not in s: return None
+    return s.replace(a, SNAP, 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", snapedit, "SetShaders code snapshot + dump")
+
 # 16) FHeartBeatThread (UE's hang watchdog) segfaults at 0x3 after ~33 s because the game thread is not progressing: park that
 # thread instead of dying (and dump the code around pc once, to see what it dereferences).
 PARK = r"""[[noreturn]] void park_forever() {
