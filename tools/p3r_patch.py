@@ -643,7 +643,9 @@ def vk_feat(s):
             NVN_LOG("nvn2: bindless de P3R %s\\n", nvn::nvn2::g_features ? "sí" : "no");
 """
     s = s.replace(a, b, 1)
-    return s.replace('#include "nnsdk/nvn/flags.h"', '#include "nnsdk/nvn/flags.h"\n#include "nnsdk/nvn/nvn2_bindless.h"', 1) if "nvn2_bindless.h" not in s else s
+    if "nvn2_bindless.h" not in s:
+        s = s.replace('#include "nnsdk/nvn/vk.h"', '#include "nnsdk/nvn/vk.h"\n#include "nnsdk/nvn/nvn2_bindless.h"', 1)
+    return s
 edit("runtime/src/nnsdk/nvn/vk.cpp", vk_feat, "vk.cpp: features bindless P3R")
 
 HOOK = r"""    {   // P3R (NVN2): el código no es de Maxwell; si el paquete SPIR-V de sm86 lo trae, se usa
