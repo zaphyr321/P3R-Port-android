@@ -7,7 +7,7 @@
 Per shader it writes OUT_DIR/sh_<hash>.spv and .json (the translator's reflection + stage); a summary goes to
 OUT_DIR/resumen.txt. Stage comes from control+0x54 >> 16 (0 vertex, 1 fragment, 5 compute; 2 geometry unsupported);
 the compute workgroup shape from control+0x58 (glsl.compute_shape)."""
-import argparse, collections, json, struct, subprocess, sys
+import argparse, collections, json, re, struct, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -20,6 +20,14 @@ import glsl  # noqa: E402
 STAGE = {0: "vs", 1: "ps", 5: "cs"}
 EXT = {"vs": "vert", "ps": "frag", "cs": "comp"}
 _dec = None
+
+
+def iface(text):
+    """Interfaz del GLSL traducido para el runtime: locaciones de entrada/salida, colores y el UBO Support."""
+    ins = sorted({int(m) for m in re.findall(r"location = (\d+)\)\s+(?:flat |noperspective |smooth )?in\s", text)})
+    outs = sorted({int(m) for m in re.findall(r"location = (\d+)\)\s+(?:flat |noperspective |smooth )?out\s+\w+\s+out_attr", text)})
+    color = sorted({int(m) for m in re.findall(r"out\s+\w+\s+out_color(\d+)", text)})
+    return {"in": ins, "out": outs, "color": color, "support": "uniform Support" in text}
 
 
 def init(spec):
@@ -59,7 +67,7 @@ def one(args):
         spv.unlink(missing_ok=True)
         first = next((l for l in (r.stdout + r.stderr).splitlines() if "ERROR" in l), "?")
         return cf.stem, "glslang", first[:140]
-    (out / f"{cf.stem}.json").write_text(json.dumps({"stage": stage, "refl": refl}, default=str))
+    (out / f"{cf.stem}.json").write_text(json.dumps({"stage": stage, "refl": refl, "io": iface(text)}, default=str))
     return cf.stem, "ok", stage
 
 
