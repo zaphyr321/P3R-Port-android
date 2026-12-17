@@ -17,15 +17,41 @@ jobs:
       - name: Ekstrak zip source (kalau ada)
         run: |
           mkdir -p extracted
-          find . -maxdepth 1 -iname '*.zip' -print0 | sort -z | tail -z -n 1 | while IFS= read -r -d '' Z; do
-            echo "Ekstrak: $Z"
+          # Urutan ekstrak: source utama -> patch Mali -> sm86 overlay
+          for Z in resonance-recomp-source.zip Mali-patch-resonance-recomp.zip sm86.zip; do
+            if [ -f "$Z" ]; then
+              echo "Ekstrak: $Z"
+              unzip -q -o "$Z" -d extracted
+            else
+              echo "Lewati (tidak ada): $Z"
+            fi
+          done
+          # Kalau masih ada zip lain di luar 3 utama, ekstrak juga
+          for Z in *.zip; do
+            [ -e "$Z" ] || continue
+            case "$Z" in
+              resonance-recomp-source.zip|Mali-patch-resonance-recomp.zip|sm86.zip) continue ;;
+            esac
+            echo "Ekstrak tambahan: $Z"
             unzip -q -o "$Z" -d extracted
           done
+          echo "Isi extracted:"
+          ls -la extracted
 
       - name: Cari folder proyek
         run: |
-          S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
-          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
+          S=$(find extracted . -maxdepth 8 \
+                \( -path ./.git -o -path ./extracted/.git \) -prune -o \
+                -path '*/tools/setup.sh' -print 2>/dev/null | head -1)
+          if [ -z "$S" ]; then
+            echo "tools/setup.sh tidak ditemukan. Isi extracted:"
+            ls -la extracted
+            echo "--- Cari semua setup.sh ---"
+            find extracted -maxdepth 6 -name setup.sh -print || true
+            echo "--- Cari folder tools ---"
+            find extracted -maxdepth 5 -type d -name tools -print || true
+            exit 1
+          fi
           D=$(dirname "$(dirname "$S")")
           echo "Folder proyek: $D"
           echo "PROJ=$D" >> "$GITHUB_ENV"
@@ -187,4 +213,3 @@ jobs:
           name: p3rport
           path: ${{ env.PROJ }}/build/*.apk
           if-no-files-found: error
-          
