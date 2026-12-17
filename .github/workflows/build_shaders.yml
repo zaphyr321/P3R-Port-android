@@ -1,0 +1,39 @@
+name: build-shaders
+
+# Traduce a SPIR-V los shaders NVN2 (SM86) que vuelca el runtime en <datos>/shaders (sh_<hash>.code + .ctrl).
+# Los volcados son datos del juego: NO se suben a este repo publico. Para usarlo, ejecutar a mano (Run workflow) con el
+# volcado en un release/artifact privado, o correr tools/sm86/p3r_batch.py en un PC.
+on:
+  workflow_dispatch:
+    inputs:
+      dump_url:
+        description: "URL (zip) del volcado de shaders; opcional, vacio = solo preparar la especificacion"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  translate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Herramientas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools spirv-tools build-essential python3 unzip curl
+      - name: Especificacion SM86 (nvdisasm de NVIDIA, se baja en el runner)
+        run: python3 tools/sm86/spec/spec.py --out tools/sm86/build/sm86 --cache scratch/nvidia
+      - name: Volcado de shaders
+        if: inputs.dump_url != ''
+        run: |
+          mkdir -p dump && curl -fsSL "${{ inputs.dump_url }}" -o dump.zip && unzip -q -o dump.zip -d dump
+      - name: Traducir
+        if: inputs.dump_url != ''
+        run: python3 tools/sm86/p3r_batch.py dump spv_out --workers 4
+      - uses: actions/upload-artifact@v4
+        if: inputs.dump_url != ''
+        with:
+          name: p3r-spirv
+          path: spv_out
