@@ -615,6 +615,111 @@ def snapedit(s):
     return s.replace(a, SNAP, 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", snapedit, "SetShaders code snapshot + dump")
 
+# 20) P3R: SPIR-V de sm86 (paquete zip) + sets bindless 2/3. Ficheros nuevos desde runtime_patch/, y enganches en
+# CMake, nvn_shader.h, vk.cpp, program.cpp (translate_stage) y executor.cpp (layout y enlace de sets).
+RP = pathlib.Path(__file__).resolve().parent.parent / "runtime_patch"
+for fn in ("spv_pack.h", "spv_pack.cpp", "nvn2_bindless.h", "nvn2_bindless.cpp"):
+    dst = ROOT / "runtime/src/nnsdk/nvn" / fn
+    dst.write_text((RP / fn).read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"ok  copy {fn}")
+edit("runtime/CMakeLists.txt", lambda s: s if "nvn2_bindless.cpp" in s else (s.replace("  src/nnsdk/nvn/spirv_cache.cpp\n", "  src/nnsdk/nvn/spirv_cache.cpp\n  src/nnsdk/nvn/spv_pack.cpp\n  src/nnsdk/nvn/nvn2_bindless.cpp\n", 1) if "  src/nnsdk/nvn/spirv_cache.cpp\n" in s else None), "CMake: spv_pack + nvn2_bindless")
+edit("runtime/recompiler/nvn_shader.h", lambda s: s if "nvn2_support_ubo" in s else (s.replace("bool has_bindless_set = false;", "bool nvn2 = false, nvn2_bindless = false, nvn2_support_ubo = false;  // P3R: SPIR-V de sm86\n    bool has_bindless_set = false;", 1) if "bool has_bindless_set = false;" in s else None), "Translated.nvn2")
+
+def vk_feat(s):
+    if "nvn2::g_features" in s: return s
+    a = "            indexing.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;\n"
+    if a not in s: return None
+    b = a + """            if (indexing_query.runtimeDescriptorArray && indexing_query.descriptorBindingPartiallyBound &&
+                indexing_query.descriptorBindingSampledImageUpdateAfterBind && indexing_query.descriptorBindingStorageImageUpdateAfterBind &&
+                indexing_query.shaderStorageImageArrayNonUniformIndexing) {  // bindless de P3R (sets 2 y 3)
+                indexing.runtimeDescriptorArray = VK_TRUE;
+                indexing.descriptorBindingPartiallyBound = VK_TRUE;
+                indexing.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                indexing.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+                indexing.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                indexing.descriptorBindingUpdateUnusedWhilePending = indexing_query.descriptorBindingUpdateUnusedWhilePending;
+                nvn::nvn2::g_features = true;
+            }
+            NVN_LOG("nvn2: bindless de P3R %s\\n", nvn::nvn2::g_features ? "sí" : "no");
+"""
+    s = s.replace(a, b, 1)
+    return s.replace('#include "nnsdk/nvn/flags.h"', '#include "nnsdk/nvn/flags.h"\n#include "nnsdk/nvn/nvn2_bindless.h"', 1) if "nvn2_bindless.h" not in s else s
+edit("runtime/src/nnsdk/nvn/vk.cpp", vk_feat, "vk.cpp: features bindless P3R")
+
+HOOK = r"""    {   // P3R (NVN2): el código no es de Maxwell; si el paquete SPIR-V de sm86 lo trae, se usa
+        uint32_t m0 = 0;
+        memcpy(&m0, reinterpret_cast<const void*>(out.code), 4);
+        if (m0 != nvnshader::kNvnCodeMagic && m0 != nvnshader::kNvnComputeCodeMagic && out.code_size && !NVN_FLAG("sin_spirv_p3r")) {
+            const uint64_t h = nvn::spvpack::hash_code(reinterpret_cast<const void*>(out.code), out.code_size);
+            std::string err;
+            if (nvn::spvpack::fill(h, out.shader, &err)) {
+                out.print = h;
+                {
+                    std::lock_guard lock(g_prints_mutex);
+                    g_prints.insert(h);
+                }
+                VkShaderModuleCreateInfo pinfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                pinfo.codeSize = out.shader.spirv.size() * sizeof(uint32_t);
+                pinfo.pCode = out.shader.spirv.data();
+                if (VkResult r = vkCreateShaderModule(nvn::vk()->device, &pinfo, nullptr, &out.module); r != VK_SUCCESS) {
+                    NVN_LOG("shader P3R %016llx: vkCreateShaderModule: %s\n", static_cast<unsigned long long>(h), nvn::vk_result_name(r));
+                    return false;
+                }
+                out.spirv_id = nvn::spirv_identity(out.shader);
+                static std::atomic<int> p3r_ok{0};
+                const int k = ++p3r_ok;
+                if (k <= 6 || k % 200 == 0)
+                    NVN_LOG("shader P3R %016llx (%s): SPIR-V del paquete (%zu palabras, %zu recursos) [%d]\n", static_cast<unsigned long long>(h),
+                            nvnshader::stage_name(out.shader.stage), out.shader.spirv.size(), out.shader.resources.size(), k);
+                return true;
+            }
+            static std::atomic<int> p3r_miss{0};
+            if (++p3r_miss <= 24)
+                NVN_LOG("shader P3R %016llx (%zu bytes): %s\n", static_cast<unsigned long long>(h), out.code_size, err.c_str());
+        }
+    }
+"""
+def hook(s):
+    if "SPIR-V del paquete" in s: return s
+    a = "    auto start = std::chrono::steady_clock::now();\n    nvnshader::Options options;\n"
+    if a not in s: return None
+    s = s.replace(a, "    auto start = std::chrono::steady_clock::now();\n" + HOOK + "    nvnshader::Options options;\n", 1)
+    return s.replace('#include "nnsdk/nvn/flags.h"', '#include "nnsdk/nvn/flags.h"\n#include "nnsdk/nvn/spv_pack.h"', 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", hook, "program.cpp: hook SPIR-V P3R")
+
+def ex_layout(s):
+    if "l.nvn2 = true" in s: return s
+    a1 = "    bool dynamic = false;\n    uint64_t memo_epoch = 0;"
+    a2 = """    l.bindless = bindless_layout_locked(shaders);
+    const VkDescriptorSetLayout sets[2] = {l.set, l.bindless};
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = l.bindless ? 2 : 1;
+    pi.pSetLayouts = sets;"""
+    a3 = "    if (prof_timing_) fine_.set_bind_ns += ns_since(bind_t0);\n"
+    a4 = "    if (bindless) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);\n"
+    if not (a1 in s and a2 in s and s.count(a3) == 1 and s.count(a4) == 2): return None
+    s = s.replace(a1, "    bool dynamic = false;\n    bool nvn2 = false;  // P3R: sets 2 y 3 (nvn2_bindless)\n    uint64_t memo_epoch = 0;", 1)
+    s = s.replace(a2, """    l.bindless = bindless_layout_locked(shaders);
+    VkDescriptorSetLayout sets[4] = {l.set, l.bindless, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t set_count = l.bindless ? 2 : 1;
+    bool any_nvn2 = false;
+    for (int s = 0; s < kStages; s++)
+        if (shaders[s] && shaders[s]->nvn2) any_nvn2 = true;
+    if (any_nvn2 && nvn::nvn2::ensure_init()) {
+        if (!sets[1]) sets[1] = nvn::nvn2::empty_layout();
+        sets[2] = nvn::nvn2::layout2();
+        sets[3] = nvn::nvn2::layout3();
+        set_count = 4;
+        l.nvn2 = true;
+    }
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = set_count;
+    pi.pSetLayouts = sets;""", 1)
+    s = s.replace(a3, "    if (l.nvn2) nvn::nvn2::bind(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline);\n" + a3, 1)
+    s = s.replace(a4, a4 + "    if (l.nvn2) nvn::nvn2::bind(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline);\n")
+    return s.replace('#include "nnsdk/nvn/flags.h"', '#include "nnsdk/nvn/flags.h"\n#include "nnsdk/nvn/nvn2_bindless.h"', 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", ex_layout, "executor.cpp: sets 2/3 en layout y enlace")
+
 # 16) FHeartBeatThread (UE's hang watchdog) segfaults at 0x3 after ~33 s because the game thread is not progressing: park that
 # thread instead of dying (and dump the code around pc once, to see what it dereferences).
 PARK = r"""[[noreturn]] void park_forever() {

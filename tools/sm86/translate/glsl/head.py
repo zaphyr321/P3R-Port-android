@@ -139,7 +139,9 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
         nb += 1
     for _v in sorted({x.removeprefix("sampler").removesuffix("Shadow") for x in getattr(b, "nvn2_tex_types", set())}): head.append(f"layout(set = 2, binding = { {'1D':0,'2D':1,'3D':2,'Cube':3,'1DArray':4,'2DArray':5,'CubeArray':6,'2DMS':7,'2DMSArray':8}.get(_v,1) }) uniform texture{_v} BLT{_v}[];")
     if getattr(b, "nvn2_tex_types", None): head.append("layout(set = 2, binding = 15) uniform sampler BLS[];"); refl["nvn2_bindless"] = True
-    for _it in sorted(getattr(b, "nvn2_img_types", set())): head.append(f"layout({'r32ui, ' if _it.startswith('uimage') else ''}set = 3, binding = 0) uniform {_it} BLI_{_it}[];")
+    _IB = {"image1D": 0, "image2D": 1, "image3D": 2, "imageCube": 3, "image1DArray": 4, "image2DArray": 5, "imageCubeArray": 6, "image2DMS": 7, "image2DMSArray": 8, "imageBuffer": 9,
+           "uimage1D": 10, "uimage2D": 11, "uimage3D": 12, "uimage2DArray": 13, "uimageBuffer": 14}  # set 3: un binding por tipo (los buffer son texel buffers)
+    for _it in sorted(getattr(b, "nvn2_img_types", set())): head.append(f"layout({'r32ui, ' if _it.startswith('uimage') else ''}set = 3, binding = {_IB.get(_it, 15)}) uniform {_it} BLI_{_it}[];")
     for bank, idx in sorted(b.txq_tex):
         n = {"sampler1D": 1, "sampler2D": 2, "sampler3D": 3, "samplerCube": 2, "sampler2DArray": 3,
              "samplerCubeArray": 3, "sampler1DArray": 2}.get(b.textures[(bank, idx)].replace("Shadow", ""), 2)  # fmt: skip

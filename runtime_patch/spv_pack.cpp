@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "nnsdk/nvn/nvn.h"
-#include "recompiler/nvn_shader.h"
+#include "nvn_shader.h"
 
 namespace nvn::spvpack {
 namespace {
@@ -321,6 +321,13 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
             r.is_written = (static_cast<uint32_t>(c.num("flags")) & 1) != 0;
             t.resources.push_back(r);
         }
+    if (const Val* io0 = root.get("io"); io0 && io0->num("support") != 0) {  // UBO "Support" del traductor (binding 0 del set 0)
+        Resource r{};
+        r.kind = Resource::UniformBuffer;
+        r.binding = 0;
+        r.cbuf_index = 17;  // sin banco de juego (los uniform buffers van de c3 a c16): se queda en el de reserva
+        t.resources.push_back(r);
+    }
     // Interfaz entre etapas (p3r_batch.py): locaciones de entrada/salida y bindings fijos del traductor.
     const Val* io = root.get("io");
     if (io) {
