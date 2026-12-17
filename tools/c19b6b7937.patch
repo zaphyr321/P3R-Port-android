@@ -1,0 +1,1096 @@
+From c19b6b7937176549145cc9a0bc3b548187844ae9 Mon Sep 17 00:00:00 2001
+From: hckrman101 <239247847+hckrman101@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 18:39:10 -0500
+Subject: [PATCH] fix(nvn): keep host pointers in host-side tables;
+ bounds-check guest ranges
+
+The native NVN and video layers kept some host pointers inside the
+game's objects, which live in guest memory. Keep them on the host side:
+
+- command buffers: the recording buffer's pointers go to a host table;
+  the object holds only its slot, and a slot names its owner
+- recording handles: a handle is used only while it is in a host set
+  of live recordings
+- virtual pools: the page table is found by the pool's GPU address
+- memory pools: the storage is a guest address, not a host pointer
+- window textures: guest addresses, checked at each use
+- video pools and decoders: a host table by guest object address
+
+Check guest addresses and sizes against the guest window before host
+code reads or writes there: NVN object and array arguments, the GPU
+address translation the renderer reads and writes through, virtual
+mappings, packaged texture data,
+deferred binds, nvdrv ioctl buffers and the video readback targets.
+UpdateUniformBuffer takes at most NVN's 64 KiB.
+
+tests/test_nvn_host_tables.py covers the range check, the slot table
+and the handle set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gpu/render/rx_nvn.h           |  18 +-
+ host/hos.h                    |   6 +
+ host/nn_video.c               |  60 +++++--
+ host/nvdrv.c                  |   3 +
+ host/nvn_native.c             | 308 ++++++++++++++++++++++++++--------
+ tests/run_all.py              |   1 +
+ tests/test_nvn_buffer_map.py  |   9 +-
+ tests/test_nvn_host_tables.py | 167 ++++++++++++++++++
+ 8 files changed, 478 insertions(+), 94 deletions(-)
+ create mode 100644 tests/test_nvn_host_tables.py
+
+diff --git a/gpu/render/rx_nvn.h b/gpu/render/rx_nvn.h
+index abe61721..d57caea0 100644
+--- a/gpu/render/rx_nvn.h
++++ b/gpu/render/rx_nvn.h
+@@ -49,14 +49,14 @@ typedef struct { uint32_t magic, flags, origin, depth_mode; } nvn_dev;
+ typedef struct { void *dev; uint32_t flags; uint64_t cmd_sz, comp_sz, ctl_sz, flush; uint64_t mem, mem_sz; } nvn_queue_builder;
+ typedef struct { uint32_t magic; uint64_t submits; } nvn_queue;
+ 
+-/* a memory pool: mem = host pointer of its storage (null: a virtual pool), gpu = its GPU address */
++/* a memory pool: mem = guest address of its storage (0: a virtual pool), gpu = its GPU address. (hookshot) The object
++   is guest memory, so it holds no host pointers: a virtual pool's page table is found by its GPU address. */
+ typedef struct { void *dev; uint64_t mem; uint64_t size; uint32_t flags; } nvn_pool_builder;   /* mem: guest address */
+-typedef struct nvn_vmap nvn_vmap;
+ typedef struct {
+     uint32_t magic, flags;
+-    uint8_t *mem;                         /* host pointer of the storage (null for a virtual pool) */
++    uint64_t mem;                         /* guest address of the storage (0 for a virtual pool) */
+     uint64_t size, gpu;                   /* GPU address: the guest address, or a virtual pool's range above 4 GB */
+-    nvn_vmap *vmap;                       /* virtual pools: the page table */
++    uint64_t reserved;
+ } nvn_pool;
+ typedef struct { const nvn_pool *pool; int64_t off; int32_t n; } nvn_dpool;   /* texture / sampler descriptor pool */
+ 
+@@ -100,21 +100,23 @@ typedef struct { uint32_t magic; uint64_t gpu; } nvn_event;   /* gpu: the 32-bit
+ typedef struct { void *dev; uint64_t native; int32_t ntex, interval, active; uint64_t tex[4]; } nvn_win_builder;   /* tex: guest addresses */
+ typedef struct {
+     uint32_t magic; int32_t ntex, interval, next, active, crop[4];
+-    nvn_tex *tex[4];
++    uint64_t tex[4];                      /* (hookshot) guest addresses, checked at each use */
+     uint64_t presents;
+ } nvn_win;
+ 
+ /* a command buffer: records go to a growable host buffer (never into the game's command memory) */
++/* (hookshot) The object is guest memory: the recording buffer's pointers (seg, cur, end) are kept in a host table
++   (host/nvn_native.c cmd_rec), and the object holds only its slot there, which names the object it belongs to. */
+ typedef struct {
+     uint32_t magic, recording;
+-    uint8_t *cur;
++    uint32_t slot, slot_pad;              /* the host table's slot (0: none yet) */
+     uint64_t guest_flags;                 /* +0x10: NVN 55 inline code writes a dirty flag here */
+-    uint8_t *end;
++    uint64_t reserved_18;
+     /* NVN 55 headers inline fast paths that read the write pointer at +0x20 and its end at +0x28 (main+0x70644c) and
+        emit raw GPU methods when 0x30 bytes fit: ~0 / 0 never fits, so every call takes the API (*Deferred) path */
+     uint64_t inline_cur, inline_end;
+     uint64_t cb, cb_data;                 /* the memory callback (guest), never called: records live in host memory */
+-    uint8_t *seg;                         /* the recording buffer */
++    uint64_t reserved_40;
+     uint64_t ctl, ctl_size;               /* control memory the game gave (guest): a handle lives as long as it */
+     uint64_t game_size;                   /* command memory the game gave (accounting only) */
+     uint64_t cmd_used, ctl_used, rec_start;
+diff --git a/host/hos.h b/host/hos.h
+index b4fb63b4..dd1843cc 100644
+--- a/host/hos.h
++++ b/host/hos.h
+@@ -67,6 +67,12 @@ extern uint64_t hos_space_end;   /* web: the guest window ends where the host's
+ #else
+ #define HOS_SPACE_END 0x8000000000ULL
+ #endif
++/* (hookshot) host pointer of the n guest bytes at a, NULL unless all of them lie in the guest window. For addresses
++   and sizes host code takes from guest memory or arguments before it reads or writes there: GP alone wraps around
++   to any host address. */
++static inline void *hos_guest_range(uint64_t a, uint64_t n) {
++    return a < (uint64_t)HOS_SPACE_END && n <= (uint64_t)HOS_SPACE_END - a ? GP(a) : (void *)0;
++}
+ #define HOS_TICK_HZ 31250000ULL   /* (mkw-recomp: the Switch 2 counter; the SDK checks it at init) */
+ 
+ /* ---- logging: HOS_TRACE=1 logs every HLE call that uses HOS_TRACE_CALL */
+diff --git a/host/nn_video.c b/host/nn_video.c
+index 14e5233b..1ab7ed44 100644
+--- a/host/nn_video.c
++++ b/host/nn_video.c
+@@ -96,13 +96,40 @@ typedef struct {
+     SRWLOCK lock;
+ } Dec;
+ 
++/* (hookshot) the host objects of the game's pool and decoder objects, by the guest object's address: kept here, not in
++   the guest object (guest memory). Few at a time (a movie's decoder and its pools). */
++typedef struct { uint64_t obj; uint32_t magic; void *p; } HostObj;
++static HostObj *host_objs;
++static size_t nhost_objs, cap_host_objs;
++static SRWLOCK host_objs_lock = SRWLOCK_INIT;
+ static void *host_of(uint64_t obj, uint32_t magic) {
+-    if (!obj || G32(obj + 8) != magic) return NULL;
+-    return (void *)(uintptr_t)G64(obj);
++    void *p = NULL;
++    if (!obj) return NULL;
++    AcquireSRWLockShared(&host_objs_lock);
++    for (size_t i = 0; i < nhost_objs; i++)
++        if (host_objs[i].obj == obj && host_objs[i].magic == magic) p = host_objs[i].p;
++    ReleaseSRWLockShared(&host_objs_lock);
++    return p;
+ }
+ static void set_host(uint64_t obj, uint32_t magic, void *p) {
+-    G64(obj) = (uint64_t)(uintptr_t)p;
+-    G32(obj + 8) = p ? magic : 0;
++    if (!obj) return;
++    AcquireSRWLockExclusive(&host_objs_lock);
++    size_t i = 0;
++    while (i < nhost_objs && host_objs[i].obj != obj) i++;
++    if (!p) {
++        if (i < nhost_objs) host_objs[i] = host_objs[--nhost_objs];
++    } else {
++        if (i == nhost_objs) {
++            if (nhost_objs == cap_host_objs) {
++                cap_host_objs = cap_host_objs ? cap_host_objs * 2 : 16;
++                host_objs = (HostObj *)realloc(host_objs, cap_host_objs * sizeof *host_objs);
++                if (!host_objs) hos_fatal(NULL, "video: out of memory");
++            }
++            nhost_objs++;
++        }
++        host_objs[i] = (HostObj){obj, magic, p};
++    }
++    ReleaseSRWLockExclusive(&host_objs_lock);
+ }
+ 
+ /* ---- the service ---- */
+@@ -199,8 +226,10 @@ HLE(_ZN2nn5codec26ReadDecoderOutputImageRgbaEPKNS0_25VideoDecoderImagePoolTypeEj
+     if (i == 0 && o->rgba_stale) pool_rgba(o);
+     const uint8_t *src = o->rgba + (size_t)i * o->w * o->h * 4;
+     const uint32_t cw = x + w <= (uint32_t)o->w ? w : o->w - x;
+-    for (uint32_t r = 0; r < h && y + r < (uint32_t)o->h; r++)
+-        memcpy(GP(dst + r * stride), src + ((size_t)(y + r) * o->w + x) * 4, (size_t)cw * 4);
++    for (uint32_t r = 0; r < h && y + r < (uint32_t)o->h; r++) {
++        void *row = hos_guest_range(dst + r * stride, (size_t)cw * 4);   /* (hookshot: only into guest memory) */
++        if (row) memcpy(row, src + ((size_t)(y + r) * o->w + x) * 4, (size_t)cw * 4);
++    }
+     HOS_WRITTEN(GP(dst), (size_t)(h ? h - 1 : 0) * stride + (size_t)cw * 4);   /* (the game may give it to the GPU) */
+     RET(0);
+ }
+@@ -228,10 +257,14 @@ HLE(_ZN2nn5codec26ReadDecoderOutputImageNv12EPKNS0_25VideoDecoderImagePoolTypeEj
+     o->read_by_api = 1;
+     const uint8_t *yp = o->nv12 + (size_t)i * o->w * o->h * 3 / 2, *uvp = yp + (size_t)o->w * o->h;
+     const uint32_t cw = x + w <= (uint32_t)o->w ? w : o->w - x;
+-    for (uint32_t r = 0; ydst && r < h && y + r < (uint32_t)o->h; r++)
+-        memcpy(GP(ydst + r * ystride), yp + (size_t)(y + r) * o->w + x, cw);
+-    for (uint32_t r = 0; uvdst && r < h / 2 && y / 2 + r < (uint32_t)o->h / 2; r++)
+-        memcpy(GP(uvdst + r * uvstride), uvp + (size_t)(y / 2 + r) * o->w + (x & ~1u), cw);
++    for (uint32_t r = 0; ydst && r < h && y + r < (uint32_t)o->h; r++) {
++        void *row = hos_guest_range(ydst + r * ystride, cw);   /* (hookshot: only into guest memory) */
++        if (row) memcpy(row, yp + (size_t)(y + r) * o->w + x, cw);
++    }
++    for (uint32_t r = 0; uvdst && r < h / 2 && y / 2 + r < (uint32_t)o->h / 2; r++) {
++        void *row = hos_guest_range(uvdst + r * uvstride, cw);
++        if (row) memcpy(row, uvp + (size_t)(y / 2 + r) * o->w + (x & ~1u), cw);
++    }
+     if (ydst) HOS_WRITTEN(GP(ydst), (size_t)(h ? h - 1 : 0) * ystride + cw);
+     if (uvdst) HOS_WRITTEN(GP(uvdst), (size_t)(h / 2 ? h / 2 - 1 : 0) * uvstride + cw);
+     RET(0);
+@@ -617,10 +650,11 @@ static void dec_acquire(Ctx *c) {
+         const size_t nv12_size = (size_t)o->w * o->h * 3 / 2, rgba_size = (size_t)o->w * o->h * 4;
+         const int rgba = o->format != 0 && o->mem_size >= rgba_size;   /* (VideoDecoderOutputFormat 0: NV12) */
+         const size_t need = rgba ? rgba_size : nv12_size;
+-        if (o->mem_size >= need && ok && (rgba ? o->rgba != NULL : 1)) {
++        void *to = hos_guest_range(o->mem, need);   /* (hookshot: only into guest memory) */
++        if (o->mem_size >= need && ok && to && (rgba ? o->rgba != NULL : 1)) {
+             if (rgba && o->rgba_stale) pool_rgba(o);
+-            memcpy(GP(o->mem), rgba ? o->rgba : o->nv12, need);
+-            HOS_WRITTEN(GP(o->mem), need);
++            memcpy(to, rgba ? o->rgba : o->nv12, need);
++            HOS_WRITTEN(to, need);
+         }
+     }
+     d->slot_pts[slot] = d->last_pts = p->pts;
+diff --git a/host/nvdrv.c b/host/nvdrv.c
+index 1a749f93..d1f3ac3e 100644
+--- a/host/nvdrv.c
++++ b/host/nvdrv.c
+@@ -478,6 +478,7 @@ static uint32_t ioctl_gpu(int fd, uint32_t group, uint32_t nr, uint64_t p, uint6
+         uint32_t n = G32(p + 8), flags = G32(p + 12);
+         uint64_t entries = in2 && in2size >= (uint64_t)n * 8 ? in2 : p + 24;   /* Ioctl2: inline; else after it */
+         (void)size;
++        if (!hos_guest_range(entries, (uint64_t)n * 8)) return NV_BAD_PARAMETER;   /* (hookshot) */
+         int sp = fds[fd].syncpt;
+         /* add_increment (bit 1): the kernel appends two sync point increments after the work (suyu's
+            BuildIncrementCommandList): the fence is the value they reach */
+@@ -598,6 +599,8 @@ static uint32_t ioctl(Ctx *c, int fd, uint32_t cmd, uint64_t buf, uint64_t x2, u
+     uint32_t nr = cmd & 0xFF, group = (cmd >> 8) & 0xFF;
+     uint64_t size = (cmd >> 16) & 0x3FFF;
+     uint32_t r;
++    /* (hookshot) the argument buffers lie in guest memory (the handlers read fixed fields up to 0x100 past the start) */
++    if (!hos_guest_range(buf, size + 0x100) || (x2 && !hos_guest_range(x2, x2size))) return NV_BAD_PARAMETER;
+     switch (fds[fd].type) {
+     case DEV_NVMAP: r = ioctl_nvmap(nr, buf); break;
+     case DEV_AS_GPU: r = ioctl_as_gpu(nr, buf, size); break;
+diff --git a/host/nvn_native.c b/host/nvn_native.c
+index 5e84958c..1a6ea23d 100644
+--- a/host/nvn_native.c
++++ b/host/nvn_native.c
+@@ -29,7 +29,27 @@ void hos_gpu_track(uint64_t guest, uint64_t size, int on);
+ 
+ /* ---- calling convention: arguments from the guest registers ---- */
+ #define NV(name) static void n_##name(Ctx *c, void *u_)
+-#define P(i) ((void *)(c->x[i] ? GP(c->x[i]) : NULL))   /* host pointer of a guest pointer argument */
++static void die(const char *fmt, ...);
++/* (hookshot) guest memory this layer reads or writes for the game: the n bytes at a, which must lie in the guest window
++   (die otherwise). Objects and arrays are guest memory, so their addresses and sizes are checked before use. An
++   object argument of no known size (P) is checked for its start (NVN_OBJ_MIN bytes): the window's top region ends at
++   the window's end, so an object there may end there too; arrays and objects of known size are checked whole. */
++#define NVN_OBJ_MIN 1u
++static void *gw(uint64_t a, uint64_t n) {
++    void *p = hos_guest_range(a, n);
++    if (!p) die("guest memory %#llx + %#llx is outside the guest window", (unsigned long long)a, (unsigned long long)n);
++    return p;
++}
++/* (hookshot) a host pointer read from guest memory (a pool or texture an object names): it must point into the window */
++static const void *in_window(const void *p, size_t n) {
++    if (!p) return NULL;
++    const uintptr_t q = (uintptr_t)p, base = (uintptr_t)A64_MEM;
++    if (q < base || !hos_guest_range(q - base, n)) die("object pointer %p is outside the guest window", p);
++    return p;
++}
++#define POOL(p) ((const nvn_pool *)in_window((p), sizeof(nvn_pool)))
++#define P(i) ((void *)(c->x[i] ? gw(c->x[i], NVN_OBJ_MIN) : NULL))   /* host pointer of a guest pointer argument */
++#define PN(i, n) ((void *)(c->x[i] ? gw(c->x[i], (n)) : NULL))     /* the same for an array of n bytes */
+ #define I(i) ((int)c->x[i])
+ #define U32(i) ((uint32_t)c->x[i])
+ #define U64(i) (c->x[i])
+@@ -38,7 +58,7 @@ static float fl(const Ctx *c, int i) { float f; memcpy(&f, &c->vreg[i][0], 4); r
+ #define F(i) fl(c, i)                                  /* the i-th float argument (v0-v7) */
+ static void retf(Ctx *c, float f) { memset(c->vreg[0], 0, 16); memcpy(&c->vreg[0][0], &f, 4); }
+ static uint64_t h2g(const void *p) { return p ? (uint64_t)((const uint8_t *)p - A64_MEM) : 0; }
+-static void *g2h(uint64_t a) { return a ? GP(a) : NULL; }
++static void *g2h(uint64_t a) { return a ? gw(a, NVN_OBJ_MIN) : NULL; }
+ #define RETP(p) RET(h2g(p))
+ 
+ static int nvn_log_on(void) { static int v = -1; if (v < 0) v = getenv("HOS_NVN_LOG_OBJECTS") != NULL; return v; }
+@@ -90,10 +110,16 @@ static void vmap_runs(struct nvn_vmap *m) {   /* (vmap_lock held exclusively) */
+                   : i + 1 < n && m->page[i + 1] && m->page[i + 1] == m->page[i] + VPAGE ? m->run[i + 1] + 1 : 1;
+ }
+ 
++/* (hookshot) a virtual pool's page table, from the host's list by the pool's GPU address (the pool object is guest memory) */
++static struct nvn_vmap *pool_vmap(const nvn_pool *o) {
++    if (!(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || o->gpu < VBASE) return NULL;
++    struct nvn_vmap *m = vmap_find(o->gpu);
++    return m && m->gpu == o->gpu ? m : NULL;
++}
+ uint64_t nvn_gpu_guest(uint64_t gpu) {
+     /* (mkw-recomp: nothing is mapped below the system region at 16 MB: a small address is an unbound buffer, which
+        TOTK's fully committed 4 GB window read as zeros and MKW's sparse window faults on) */
+-    if (gpu < VBASE) return gpu >= HOS_SYSTEM_BASE ? gpu : 0;
++    if (gpu < VBASE) return gpu >= HOS_SYSTEM_BASE && gpu < HOS_SPACE_END ? gpu : 0;
+     const struct nvn_vmap *m = vmap_find(gpu);
+     if (!m) return 0;
+     const uint64_t p = m->page[(gpu - m->gpu) / VPAGE];
+@@ -104,7 +130,10 @@ uint8_t *nvn_gpu_host(uint64_t gpu) {
+     return g ? (uint8_t *)GP(g) : NULL;
+ }
+ uint64_t nvn_gpu_contiguous(uint64_t gpu, uint64_t n) {
+-    if (gpu < VBASE) return n;
++    if (gpu < VBASE) {   /* (hookshot: up to the guest window's end, not past it) */
++        if (gpu < HOS_SYSTEM_BASE || gpu >= HOS_SPACE_END) return 0;
++        return n < HOS_SPACE_END - gpu ? n : HOS_SPACE_END - gpu;
++    }
+     const struct nvn_vmap *m = vmap_find(gpu);
+     if (!m) return 0;
+     const uint64_t i = (gpu - m->gpu) / VPAGE;
+@@ -255,6 +284,7 @@ NV(nvnMemoryPoolInitialize) {
+         struct nvn_vmap *m = (struct nvn_vmap *)calloc(1, sizeof *m);
+         m->page = (uint64_t *)calloc(o->size / VPAGE, sizeof(uint64_t));
+         m->run = (uint32_t *)calloc(o->size / VPAGE, sizeof(uint32_t));
++        if (!m->page || !m->run || o->size >= VBASE) die("virtual pool of %#llx bytes", (unsigned long long)o->size);
+         AcquireSRWLockExclusive(&vmap_lock);
+         m->gpu = next_vbase;
+         m->size = o->size;
+@@ -263,7 +293,6 @@ NV(nvnMemoryPoolInitialize) {
+         vmaps = m;
+         InterlockedIncrement(&vmap_gen);
+         ReleaseSRWLockExclusive(&vmap_lock);
+-        o->vmap = m;
+         o->gpu = m->gpu;
+         OLOG("virtual pool %#llx bytes at GPU %#llx", (unsigned long long)o->size, (unsigned long long)o->gpu);
+         if (getenv("HOS_NVN_LOG_VMAP"))
+@@ -273,7 +302,8 @@ NV(nvnMemoryPoolInitialize) {
+         return;
+     }
+     if (!b->mem) die("memory pool without storage (flags %#x size %#llx)", o->flags, (unsigned long long)o->size);
+-    o->mem = (uint8_t *)GP(b->mem);
++    gw(b->mem, o->size);   /* (hookshot: the storage lies in guest memory) */
++    o->mem = b->mem;
+     o->gpu = b->mem;
+     hos_gpu_track(o->gpu, o->size, 1);   /* (the CPU's writes to it reach the renderer through write watch) */
+     rx_nvn_pool_created(o->gpu, o->size);
+@@ -293,18 +323,23 @@ static int no_pool(Ctx *c, const char *what) {
+ NV(nvnMemoryPoolFinalize) {
+     if (no_pool(c, "finalize")) return;
+     nvn_pool *o = (nvn_pool *)P(0);
+-    if (o->vmap) {   /* (its GPU range is not reused) */
++    struct nvn_vmap *vm = pool_vmap(o);
++    if (vm) {   /* (its GPU range is not reused) */
+         int mapped = 0;   /* (pages still mapped: what the GPU drew there goes into their memory first) */
+-        for (uint64_t k = 0; k < o->size / VPAGE && !mapped; k++) mapped = o->vmap->page[k] != 0;
+-        if (mapped) rx_nvn_vmap_changing(o->gpu, o->size);
++        for (uint64_t k = 0; k < vm->size / VPAGE && !mapped; k++) mapped = vm->page[k] != 0;
++        if (mapped) rx_nvn_vmap_changing(vm->gpu, vm->size);
+         AcquireSRWLockExclusive(&vmap_lock);
++        int found = 0;
+         for (struct nvn_vmap **p = &vmaps; *p; p = &(*p)->next)
+-            if (*p == o->vmap) {
+-                *p = o->vmap->next;
++            if (*p == vm) {
++                *p = vm->next;
++                found = 1;
+                 break;
+             }
+-        o->vmap->next = dead_vmaps;   /* (kept: a lookup may still hold it) */
+-        dead_vmaps = o->vmap;
++        if (found) {   /* (kept: a lookup may still hold it) */
++            vm->next = dead_vmaps;
++            dead_vmaps = vm;
++        }
+         InterlockedIncrement(&vmap_gen);
+         ReleaseSRWLockExclusive(&vmap_lock);
+     } else if (o->mem) {
+@@ -325,7 +360,7 @@ NV(nvnMemoryPoolMap) {
+     const nvn_pool *o = (const nvn_pool *)P(0);
+     if (o->magic != NVN_MAGIC('P', 'O', 'O', 'L') || (o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) { RET(0); return; }
+     if (!o->mem) die("CPU mapping of a virtual pool");
+-    RETP(o->mem);
++    RET(o->mem);
+ }
+ NV(nvnMemoryPoolGetBufferAddress) {
+     if (no_pool(c, "buffer address")) { RET(0); return; }
+@@ -343,8 +378,9 @@ NV(nvnMemoryPoolMapVirtual) {
+     if (no_pool(c, "map virtual")) return;
+     nvn_pool *v = (nvn_pool *)P(0);
+     const int n = I(1);
+-    const uint8_t *r = (const uint8_t *)P(2);
+-    if (!v->vmap || n < 0) die("MapVirtual on a pool that is not virtual");
++    struct nvn_vmap *vm = pool_vmap(v);
++    if (!vm || n < 0) die("MapVirtual on a pool that is not virtual");
++    const uint8_t *r = (const uint8_t *)PN(2, 0x28ull * (uint64_t)n);
+     for (int i = 0; i < n; i++) {
+         uint64_t pool, size;
+         int64_t poff, voff;
+@@ -352,15 +388,19 @@ NV(nvnMemoryPoolMapVirtual) {
+         memcpy(&poff, r + 0x28 * i + 8, 8);
+         memcpy(&voff, r + 0x28 * i + 16, 8);
+         memcpy(&size, r + 0x28 * i + 24, 8);
+-        if (voff < 0 || poff < 0 || !size || (uint64_t)voff + size > v->size || ((uint64_t)voff | (uint64_t)poff | size) % VPAGE)
++        if (voff < 0 || poff < 0 || !size || size > vm->size || (uint64_t)voff > vm->size - size ||
++            ((uint64_t)voff | (uint64_t)poff | size) % VPAGE)
+             die("MapVirtual request %d: virtual %#llx physical %#llx size %#llx", i, (unsigned long long)voff,
+                 (unsigned long long)poff, (unsigned long long)size);
+-        const nvn_pool *p = pool ? (const nvn_pool *)GP(pool) : NULL;
+-        if (p && (!p->mem || (uint64_t)poff + size > p->size)) die("MapVirtual request %d: physical pool", i);
++        const nvn_pool *p = pool ? (const nvn_pool *)gw(pool, sizeof(nvn_pool)) : NULL;
++        /* (hookshot: the physical pages must lie in guest memory; the pool object is guest memory) */
++        if (p && (!p->mem || p->gpu != p->mem || size > p->size || (uint64_t)poff > p->size - size ||
++                  !hos_guest_range(p->gpu + (uint64_t)poff, size)))
++            die("MapVirtual request %d: physical pool", i);
+         {   /* (pages mapped now that change: what the GPU drew into textures there goes into their memory first, while
+                the old mapping holds: MK World draws its course maps' tiles in small pools and moves their pages) */
+             int mapped = 0;
+-            for (uint64_t k = 0; k < size / VPAGE && !mapped; k++) mapped = v->vmap->page[(uint64_t)voff / VPAGE + k] != 0;
++            for (uint64_t k = 0; k < size / VPAGE && !mapped; k++) mapped = vm->page[(uint64_t)voff / VPAGE + k] != 0;
+             if (mapped) rx_nvn_vmap_changing(v->gpu + (uint64_t)voff, size);
+         }
+         {   /* (HOS_NVN_LOG_VMAP=<lowest pool GPU address, hex>: the requests into pools from there, 3000 lines; how many
+@@ -378,7 +418,7 @@ NV(nvnMemoryPoolMapVirtual) {
+             if (log_vmap && ((v->gpu >= vmap_from && InterlockedIncrement(&logged) <= 3000) || t % 2000 == 0)) {
+                 uint64_t nz = 0;   /* (what the physical pages hold as they are mapped) */
+                 if (p && p->mem)
+-                    for (uint64_t k = 0; k < size; k++) nz += p->mem[(uint64_t)poff + k] != 0;
++                    for (uint64_t k = 0; k < size; k++) nz += ((const uint8_t *)GP(p->mem))[(uint64_t)poff + k] != 0;
+                 hos_log("nvn: MapVirtual #%ld: pool %#llx (%#llx bytes) +%#llx..+%#llx -> %s %#llx+%#llx (flags %#x), %llu bytes "
+                         "not zero there (lr %#llx)", (long)t, (unsigned long long)v->gpu, (unsigned long long)v->size,
+                         (unsigned long long)voff, (unsigned long long)((uint64_t)voff + size), p ? "pool" : "unmapped",
+@@ -388,8 +428,8 @@ NV(nvnMemoryPoolMapVirtual) {
+         }
+         AcquireSRWLockExclusive(&vmap_lock);
+         for (uint64_t k = 0; k < size / VPAGE; k++)
+-            v->vmap->page[(uint64_t)voff / VPAGE + k] = p ? p->gpu + (uint64_t)poff + k * VPAGE : 0;
+-        vmap_runs(v->vmap);
++            vm->page[(uint64_t)voff / VPAGE + k] = p ? p->gpu + (uint64_t)poff + k * VPAGE : 0;
++        vmap_runs(vm);
+         InterlockedIncrement(&vpage_gen);
+         ReleaseSRWLockExclusive(&vmap_lock);
+     }
+@@ -412,8 +452,9 @@ NV(nvnBufferBuilderSetStorage) {
+ }
+ NV(nvnBufferInitialize) {
+     const nvn_buffer_builder *b = (const nvn_buffer_builder *)P(1);
+-    if (!b->pool || b->pool->magic != NVN_MAGIC('P', 'O', 'O', 'L') || b->off < 0 || (uint64_t)b->off > b->pool->size ||
+-        b->size > b->pool->size - (uint64_t)b->off) { RET(0); return; }
++    const nvn_pool *bp = POOL(b->pool);
++    if (!bp || bp->magic != NVN_MAGIC('P', 'O', 'O', 'L') || b->off < 0 || (uint64_t)b->off > bp->size ||
++        b->size > bp->size - (uint64_t)b->off) { RET(0); return; }
+     nvn_buffer *o = (nvn_buffer *)P(0);
+     o->magic = NVN_MAGIC('B', 'U', 'F', 0);
+     o->pool = b->pool;
+@@ -445,12 +486,13 @@ NV(nvnBufferMap) {
+     const nvn_buffer *o = (const nvn_buffer *)P(0);
+     if (!o) { RET(0); return; }
+     if (!o->pool) { RET(scratch_map(o->size ? o->size : 0x1000, c->x[30])); return; }
+-    if (!o->pool->mem) { RET(0); return; }
+-    RETP(o->pool->mem + o->off);
++    const nvn_pool *pool = POOL(o->pool);
++    if (!pool->mem) { RET(0); return; }
++    RET(pool->mem + (uint64_t)o->off);
+ }
+ NV(nvnBufferGetAddress) {
+     const nvn_buffer *o = (const nvn_buffer *)P(0);
+-    RET(o->pool ? o->pool->gpu + (uint64_t)o->off : 0);
++    RET(o->pool ? POOL(o->pool)->gpu + (uint64_t)o->off : 0);
+ }
+ NV(nvnBufferGetMemoryPool) { RETP(((const nvn_buffer *)P(0))->pool); }
+ NV(nvnBufferGetMemoryOffset) { RET((uint64_t)((const nvn_buffer *)P(0))->off); }
+@@ -458,7 +500,7 @@ NV(nvnBufferGetSize) { RET(((const nvn_buffer *)P(0))->size); }
+ NV(nvnBufferFlushMappedRange) {}
+ NV(nvnBufferInvalidateMappedRange) {
+     const nvn_buffer *o = (const nvn_buffer *)P(0);
+-    if (o->pool) rx_nvn_invalidate(o->pool->gpu + (uint64_t)o->off + U64(1), U64(2));
++    if (o->pool) rx_nvn_invalidate(POOL(o->pool)->gpu + (uint64_t)o->off + U64(1), U64(2));
+ }
+ NV(nvnBufferSetDebugLabel) {}
+ 
+@@ -671,9 +713,9 @@ NV(nvnTextureInitialize) {
+     o->has_layout = b->has_layout;
+     memcpy(o->layout, b->layout, 8);
+     nvn_tex_layout(&o->d, &o->L);
+-    o->gpu = b->pool ? b->pool->gpu + (uint64_t)b->off : 0;
++    o->gpu = b->pool ? POOL(b->pool)->gpu + (uint64_t)b->off : 0;
+     if (b->pkg_data) {   /* packaged data: copied into the storage (a CPU write the dirty tracking sees) */
+-        if (!o->gpu || !nvn_gpu_write(o->gpu, GP(b->pkg_data), o->L.size)) die("packaged texture data without storage");
++        if (!o->gpu || !nvn_gpu_write(o->gpu, gw(b->pkg_data, o->L.size), o->L.size)) die("packaged texture data without storage");
+     }
+     o->serial = new_serial();
+     live_put(o);
+@@ -1060,14 +1102,14 @@ NV(nvnEventInitialize) {
+     if (!b->pool) { RET(0); return; }
+     nvn_event *e = (nvn_event *)P(0);
+     e->magic = NVN_MAGIC('E', 'V', 'N', 'T');
+-    e->gpu = b->pool->gpu + (uint64_t)b->off;
++    e->gpu = POOL(b->pool)->gpu + (uint64_t)b->off;
+     RET(1);
+ }
+ NV(nvnEventFinalize) { ((nvn_event *)P(0))->magic = 0; }
+ /* (hookshot) an NVN event's value from the host (hos_thread.c's present poll): 0 when it is no event */
+ int hos_nvn_event_value(uint64_t guest_event, uint32_t *v) {
+-    const nvn_event *e = (const nvn_event *)GP(guest_event);
+-    if (!guest_event || e->magic != NVN_MAGIC('E', 'V', 'N', 'T')) return 0;
++    const nvn_event *e = (const nvn_event *)hos_guest_range(guest_event, sizeof(nvn_event));
++    if (!guest_event || !e || e->magic != NVN_MAGIC('E', 'V', 'N', 'T')) return 0;
+     *v = 0;
+     nvn_gpu_read(e->gpu, v, 4);
+     return 1;
+@@ -1186,23 +1228,83 @@ static void pool_put(void *b, unsigned cls) {
+     if (!keep) free(b);
+ }
+ 
++/* (hookshot) A command buffer's recording buffer lives in host memory, and its pointers in this table, not in the
++   object (guest memory). The object holds its slot's number; a slot names the object it belongs to, so a slot number
++   that is not the object's own is not used: the object gets a new slot, as an object never initialized does. Slots are
++   in chunks that are never freed, so a lookup needs no lock (a command buffer records on one thread at a time). */
++typedef struct { uint64_t owner; uint8_t *seg, *cur, *end; } cmd_rec;
++#define CMD_CHUNK_BITS 10
++#define CMD_CHUNKS 4096u                     /* (4M command buffers at once) */
++static cmd_rec *volatile cmd_chunks[CMD_CHUNKS];
++static SRWLOCK cmd_lock = SRWLOCK_INIT;
++static uint32_t cmd_next = 1, *cmd_free;     /* (slot 0: none) */
++static size_t ncmd_free, cap_cmd_free;
++static cmd_rec *cmd_slot(uint32_t s) {
++    if (!s || (s >> CMD_CHUNK_BITS) >= CMD_CHUNKS) return NULL;
++    cmd_rec *k = cmd_chunks[s >> CMD_CHUNK_BITS];
++    return k ? &k[s & ((1u << CMD_CHUNK_BITS) - 1)] : NULL;
++}
++static cmd_rec *cmd_adopt(nvn_cmd *o) {
++    const uint64_t me = h2g(o);
++    AcquireSRWLockExclusive(&cmd_lock);
++    const uint32_t s = ncmd_free ? cmd_free[--ncmd_free] : cmd_next++;
++    if ((s >> CMD_CHUNK_BITS) >= CMD_CHUNKS) die("too many command buffers");
++    if (!cmd_chunks[s >> CMD_CHUNK_BITS]) {
++        cmd_rec *k = (cmd_rec *)calloc((size_t)1 << CMD_CHUNK_BITS, sizeof *k);
++        if (!k) die("command buffer table");
++        cmd_chunks[s >> CMD_CHUNK_BITS] = k;
++    }
++    cmd_rec *r = cmd_slot(s);
++    memset(r, 0, sizeof *r);
++    r->owner = me;
++    ReleaseSRWLockExclusive(&cmd_lock);
++    o->slot = s;
++    return r;
++}
++static cmd_rec *cmd_host(nvn_cmd *o) {
++    cmd_rec *r = cmd_slot(o->slot);
++    if (r && r->owner == h2g(o)) return r;
++    static volatile LONG told;
++    if (o->slot && InterlockedIncrement(&told) <= 4)
++        hos_log("nvn: command buffer %#llx names slot %u, which is not its own: a new one", (unsigned long long)h2g(o), o->slot);
++    return cmd_adopt(o);
++}
++static volatile LONG64 seg_bytes, seg_count;   /* (the command buffers' segments, for the recordings' log line) */
++static void cmd_release(nvn_cmd *o) {   /* the object's slot and recording buffer back */
++    cmd_rec *r = cmd_slot(o->slot);
++    if (!r || r->owner != h2g(o)) {
++        o->slot = 0;
++        return;
++    }
++    if (r->seg) {
++        InterlockedAdd64(&seg_bytes, -(LONG64)(r->end - r->seg));
++        InterlockedDecrement64(&seg_count);
++        pool_put(r->seg, pool_off() ? POOL_MAX + 1 : pool_class((size_t)(r->end - r->seg)));
++    }
++    AcquireSRWLockExclusive(&cmd_lock);
++    memset(r, 0, sizeof *r);
++    if (ncmd_free == cap_cmd_free) {
++        cap_cmd_free = cap_cmd_free ? cap_cmd_free * 2 : 256;
++        cmd_free = (uint32_t *)realloc(cmd_free, cap_cmd_free * sizeof *cmd_free);
++        if (!cmd_free) die("command buffer table");
++    }
++    cmd_free[ncmd_free++] = o->slot;
++    ReleaseSRWLockExclusive(&cmd_lock);
++    o->slot = 0;
++}
+ NV(nvnCommandBufferInitialize) {
+     nvn_cmd *o = CB(P(0));
++    cmd_release(o);   /* (initialized again without Finalize: its recording buffer back) */
+     memset(o, 0, sizeof *o);
+     o->magic = NVN_MAGIC('C', 'M', 'D', 'B');
+     o->inline_cur = ~0ull;
+     o->inline_end = 0;
++    cmd_adopt(o);
+     RET(1);
+ }
+-static volatile LONG64 seg_bytes, seg_count;   /* (the command buffers' segments, for the recordings' log line) */
+ NV(nvnCommandBufferFinalize) {
+     nvn_cmd *o = CB(P(0));
+-    if (o->seg) {
+-        InterlockedAdd64(&seg_bytes, -(LONG64)(o->end - o->seg));
+-        InterlockedDecrement64(&seg_count);
+-    }
+-    if (o->seg) pool_put(o->seg, pool_off() ? POOL_MAX + 1 : pool_class((size_t)(o->end - o->seg)));
+-    o->seg = o->cur = o->end = NULL;
++    cmd_release(o);
+     o->magic = 0;
+ }
+ NV(nvnCommandBufferSetMemoryCallback) { CB(P(0))->cb = U64(1); }
+@@ -1214,8 +1316,8 @@ NV(nvnCommandBufferSetControlMemoryCallbackEnabled) {}
+ NV(nvnCommandBufferSetDebugLabel) {}
+ 
+ static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { nvn_op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
+-static void cmd_reserve(nvn_cmd *o, size_t need) {
+-    if (o->seg && o->cur + need + OP_RESERVE <= o->end) return;
++static void cmd_reserve_rec(cmd_rec *o, size_t need) {
++    if (o->seg && need + OP_RESERVE <= (size_t)(o->end - o->cur)) return;
+     const size_t used = o->seg ? (size_t)(o->cur - o->seg) : 0;
+     size_t cap = o->seg ? (size_t)(o->end - o->seg) : 0;
+     if (!cap) cap = 64 << 10;
+@@ -1235,9 +1337,10 @@ static void cmd_reserve(nvn_cmd *o, size_t need) {
+ }
+ static uint8_t *cmd_alloc(nvn_cmd *o, uint32_t size) {
+     size = (size + 7) & ~7u;
+-    cmd_reserve(o, size);
+-    uint8_t *p = o->cur;
+-    o->cur += size;
++    cmd_rec *r = cmd_host(o);
++    cmd_reserve_rec(r, size);
++    uint8_t *p = r->cur;
++    r->cur += size;
+     o->cmd_used += size;
+     o->hw_used += size;
+     o->last_rec = size;
+@@ -1277,6 +1380,50 @@ typedef struct { uint64_t magic, bytes, cls; } copy_prefix;   /* (cls: its pool
+ typedef struct { copy_prefix *p; uint64_t after; } dead_copy;
+ static dead_copy *dead;
+ static size_t ndead, cap_dead;
++/* (hookshot) The live handles, a host set (open addressing, copy_lock held): a handle the game passes back is a host
++   address, so it is used only when it is in the set, never on what the memory at that address holds. */
++static uint64_t *live_handles;
++static size_t live_cap, nlive;
++static size_t live_at(uint64_t h, size_t cap) { return (size_t)((h * 0x9E3779B97F4A7C15ull) >> 24) & (cap - 1); }
++static void live_handle_add(uint64_t h) {   /* (copy_lock held exclusively) */
++    if ((nlive + 1) * 2 > live_cap) {
++        const size_t cap = live_cap ? live_cap * 2 : 65536;
++        uint64_t *t = (uint64_t *)calloc(cap, sizeof *t);
++        if (!t) die("recording handle set");
++        for (size_t i = 0; i < live_cap; i++) {
++            if (!live_handles[i]) continue;
++            size_t k = live_at(live_handles[i], cap);
++            while (t[k]) k = (k + 1) & (cap - 1);
++            t[k] = live_handles[i];
++        }
++        free(live_handles);
++        live_handles = t, live_cap = cap;
++    }
++    size_t k = live_at(h, live_cap);
++    while (live_handles[k] && live_handles[k] != h) k = (k + 1) & (live_cap - 1);
++    if (!live_handles[k]) live_handles[k] = h, nlive++;
++}
++static int live_handle_has(uint64_t h) {   /* (copy_lock held) */
++    if (!h || !live_cap) return 0;
++    for (size_t k = live_at(h, live_cap); live_handles[k]; k = (k + 1) & (live_cap - 1))
++        if (live_handles[k] == h) return 1;
++    return 0;
++}
++static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; backward shift, no tombstones) */
++    if (!h || !live_cap) return;
++    size_t k = live_at(h, live_cap);
++    while (live_handles[k] && live_handles[k] != h) k = (k + 1) & (live_cap - 1);
++    if (!live_handles[k]) return;
++    live_handles[k] = 0, nlive--;
++    for (size_t j = (k + 1) & (live_cap - 1); live_handles[j]; j = (j + 1) & (live_cap - 1)) {
++        const size_t want = live_at(live_handles[j], live_cap);
++        /* (move it into the hole when its probe run starts at or before the hole) */
++        if (((j - want) & (live_cap - 1)) >= ((j - k) & (live_cap - 1))) {
++            live_handles[k] = live_handles[j], live_handles[j] = 0;
++            k = j;
++        }
++    }
++}
+ static void free_dead_copies(void) {   /* (copy_lock held) */
+     const uint64_t done = rx_nvn_replayed();
+     for (size_t i = 0; i < ndead;) {
+@@ -1307,6 +1454,7 @@ static void release_copies(uint64_t lo, uint64_t hi) {
+             }
+             copy_prefix *p = (copy_prefix *)n->copy - 1;
+             p->magic = 0;   /* (no submit names it any more) */
++            live_handle_remove((uint64_t)(uintptr_t)n->copy);
+             if (ndead == cap_dead) {
+                 cap_dead = cap_dead ? cap_dead * 2 : 1024;
+                 dead = (dead_copy *)realloc(dead, cap_dead * sizeof *dead);
+@@ -1342,13 +1490,19 @@ static void sweep_overwritten_copies(void) {   /* (copy_lock held) */
+                 pn = &n->next;
+                 continue;
+             }
+-            memcpy(mark, GP(n->ctl), sizeof mark);
++            void *at = hos_guest_range(n->ctl, sizeof mark);
++            if (!at) {
++                pn = &n->next;
++                continue;
++            }
++            memcpy(mark, at, sizeof mark);
+             if (mark[0] == COPY_MARK && mark[1] == (uint64_t)(uintptr_t)n->copy) {
+                 pn = &n->next;
+                 continue;
+             }
+             copy_prefix *pre = (copy_prefix *)n->copy - 1;
+             pre->magic = 0;
++            live_handle_remove((uint64_t)(uintptr_t)n->copy);
+             if (ndead == cap_dead) {
+                 cap_dead = cap_dead ? cap_dead * 2 : 1024;
+                 dead = (dead_copy *)realloc(dead, cap_dead * sizeof *dead);
+@@ -1383,7 +1537,8 @@ NV(nvnCommandBufferBeginRecording) {
+     nvn_cmd *o = CB(P(0));
+     if (o->recording) hos_log("nvn: BeginRecording while recording");
+     o->recording = 1;
+-    o->cur = o->seg;
++    cmd_rec *r = cmd_host(o);
++    r->cur = r->seg;
+     o->rec_start = o->cmd_used;
+     uint8_t *p = cmd_alloc(o, 8);
+     put_hdr(p, NOP_BEGIN, 8);
+@@ -1429,7 +1584,8 @@ NV(nvnCommandBufferEndRecording) {
+     put_hdr(p, NOP_END, 8);
+     o->hw_used -= 8;
+     o->recording = 0;
+-    uint8_t *copy = flatten(o->seg, (size_t)(o->cur - o->seg));
++    const cmd_rec *r = cmd_host(o);
++    uint8_t *copy = flatten(r->seg, (size_t)(r->cur - r->seg));
+     /* the copy is tied to the control memory position the console driver's descriptor would take */
+     const uint64_t at = o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
+     o->ctl_used += 64;
+@@ -1439,7 +1595,7 @@ NV(nvnCommandBufferEndRecording) {
+     n->marked = 0;
+     if (o->ctl && o->ctl_used <= o->ctl_size) {   /* (the mark in the descriptor's place: see sweep_overwritten_copies) */
+         const uint64_t mark[2] = {COPY_MARK, (uint64_t)(uintptr_t)copy};
+-        memcpy(GP(at), mark, sizeof mark);
++        memcpy(gw(at, sizeof mark), mark, sizeof mark);
+         n->marked = 1;
+     }
+     AcquireSRWLockExclusive(&copy_lock);
+@@ -1452,6 +1608,7 @@ NV(nvnCommandBufferEndRecording) {
+     n->next = rec_buckets[b];
+     rec_buckets[b] = n;
+     ncopies++;
++    live_handle_add((uint64_t)(uintptr_t)copy);
+     static uint64_t made;
+     if (++made % 25000 == 0) sweep_overwritten_copies();
+     if (made % 50000 == 0)
+@@ -1468,8 +1625,11 @@ NV(nvnCommandBufferEndRecording) {
+ }
+ NV(nvnCommandBufferIsRecording) { RET(CB(P(0))->recording != 0); }
+ static void check_handle(uint64_t h) {
+-    const copy_prefix *p = (const copy_prefix *)(uintptr_t)h - 1;
+-    if (!h || p->magic != COPY_MAGIC) die("command handle %#llx is not a live recording", (unsigned long long)h);
++    AcquireSRWLockShared(&copy_lock);
++    const int live = live_handle_has(h);
++    ReleaseSRWLockShared(&copy_lock);
++    if (!live || ((const copy_prefix *)(uintptr_t)h - 1)->magic != COPY_MAGIC)
++        die("command handle %#llx is not a live recording", (unsigned long long)h);
+ }
+ /* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
+    caller is submitted) */
+@@ -1479,22 +1639,23 @@ static void inline_recording(nvn_cmd *o, uint64_t h) {
+     const size_t total = (size_t)pre->bytes - sizeof *pre;   /* BEGIN, the records, END: the records in one copy */
+     if (total <= 16) return;
+     const size_t n = total - 16;
+-    cmd_reserve(o, n);
+-    memcpy(o->cur, (const uint8_t *)(uintptr_t)h + 8, n);
+-    o->cur += n;
++    cmd_rec *r = cmd_host(o);
++    cmd_reserve_rec(r, n);
++    memcpy(r->cur, (const uint8_t *)(uintptr_t)h + 8, n);
++    r->cur += n;
+     o->cmd_used += n;
+     o->hw_used += n;
+     o->last_rec = 0;
+ }
+ NV(nvnCommandBufferCallCommands) {
+-    const uint64_t *h = (const uint64_t *)P(2);
++    const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
+     for (int i = 0; i < I(1); i++) {
+         if (nwatch_handles) watch_handle_called(c, h[i], "called");
+         inline_recording(CB(P(0)), h[i]);
+     }
+ }
+ NV(nvnCommandBufferCopyCommands) {
+-    const uint64_t *h = (const uint64_t *)P(2);
++    const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
+     for (int i = 0; i < I(1); i++) {
+         if (nwatch_handles) watch_handle_called(c, h[i], "copied");
+         inline_recording(CB(P(0)), h[i]);
+@@ -1611,18 +1772,20 @@ NV(nvnCommandBufferCopyBufferToBuffer) {
+ /* the data is copied at record time (the caller may change it afterwards); written in GPU order at replay */
+ NV(nvnCommandBufferUpdateUniformBuffer) {
+     const uint64_t n = U64(4);
++    /* (hookshot) NVN's limit is 64 KiB an update; a larger size is not recorded (its record size is 32-bit) */
++    if (n > 0x10000) die("UpdateUniformBuffer of %#llx bytes", (unsigned long long)n);
+     nvn_cmd *o = CB(P(0));
+     const uint32_t sz = (uint32_t)(8 + sizeof(nvn_p_update_ub) + n);
+     uint8_t *p = cmd_alloc(o, sz);
+     put_hdr(p, NOP_UPDATE_UB, (sz + 7) & ~7u);
+     nvn_p_update_ub u = {U64(1) + U64(3), n};
+     memcpy(p + 8, &u, sizeof u);
+-    memcpy(p + 8 + sizeof u, P(5), n);
++    memcpy(p + 8 + sizeof u, PN(5, n), n);
+ }
+ 
+ static void set_view(nvn_view *dst, uint8_t *has, uint64_t v) {
+     *has = v != 0;
+-    if (v) memcpy(dst, GP(v), sizeof *dst);
++    if (v) memcpy(dst, gw(v, sizeof *dst), sizeof *dst);
+ }
+ static void tex_copy(const nvn_tex **dst, uint64_t t);
+ /* HOS_NVN_WATCH_RT=<guest hex> (debugging): who sets that render target, as guest call chains (each new one once),
+@@ -1952,7 +2115,7 @@ static void pins_grow(void) {
+ }
+ static void tex_copy(const nvn_tex **dst, uint64_t t) {
+     if (!t) { *dst = NULL; return; }
+-    const nvn_tex *o = (const nvn_tex *)GP(t);
++    const nvn_tex *o = (const nvn_tex *)gw(t, sizeof(nvn_tex));
+     if (!o->serial) die("recording refers to an uninitialized texture object %#llx", (unsigned long long)t);
+     const uint64_t h = pin_hash(o);
+     AcquireSRWLockExclusive(&pin_lock);
+@@ -2162,11 +2325,11 @@ static void resolve_deferred(uint8_t *p) {
+         if (h.op == NOP_END) return;
+         if (h.op == NOP_BIND_TEX || h.op == NOP_BIND_IMG || h.op == NOP_BIND_SAMP) {
+             nvn_p_bind_handles *b = (nvn_p_bind_handles *)(p + 8);
+-            if (b->src && b->n > 0 && b->n <= 32) memcpy(b->h, GP(b->src), 8 * (size_t)b->n);
++            if (b->src && b->n > 0 && b->n <= 32) memcpy(b->h, gw(b->src, 8 * (size_t)b->n), 8 * (size_t)b->n);
+         }
+         if (h.op == NOP_BIND_BUFS) {
+             nvn_p_bind_bufs *b = (nvn_p_bind_bufs *)(p + 8);
+-            if (b->src && b->n > 0 && b->n <= 16) memcpy(b->r, GP(b->src), sizeof(NVNbufferRange) * (size_t)b->n);
++            if (b->src && b->n > 0 && b->n <= 16) memcpy(b->r, gw(b->src, sizeof(NVNbufferRange) * (size_t)b->n), sizeof(NVNbufferRange) * (size_t)b->n);
+         }
+         p += h.size;
+     }
+@@ -2177,7 +2340,7 @@ NV(nvnQueueSubmitCommands) {
+     const int n = I(1);
+     uint64_t h[64];
+     if (n < 0 || n > 64) die("submit of %d handles", n);
+-    memcpy(h, P(2), 8 * (size_t)n);
++    memcpy(h, PN(2, 8 * (size_t)n), 8 * (size_t)n);
+     q->submits++;
+     {   /* (which queues submit, 60 lines then every 20000: the game's queues are replayed on one, in arrival order) */
+         static volatile LONG k;
+@@ -2213,6 +2376,11 @@ NV(nvnQueueSubmitCommands) {
+ 
+ /* ---- window ---- */
+ #define WB(p) ((nvn_win_builder *)(p))
++/* (hookshot) a window texture: a guest address, checked at each use (the window object is guest memory) */
++static const nvn_tex *win_tex(const nvn_win *o, int i) {
++    if (i < 0 || i >= 4 || !o->tex[i]) die("window texture %d", i);
++    return (const nvn_tex *)gw(o->tex[i], sizeof(nvn_tex));
++}
+ void hos_vi_native_acquire(int active);
+ void hos_vi_native_presented(void);
+ NV(nvnWindowBuilderSetDefaults) {
+@@ -2244,9 +2412,10 @@ NV(nvnWindowInitialize) {
+     o->interval = b->interval;
+     o->active = b->active ? b->active : b->ntex;
+     if (o->ntex < 2 || o->ntex > 4 || o->active < 2 || o->active > o->ntex) { RET(0); return; }
+-    for (int i = 0; i < o->ntex; i++) o->tex[i] = (nvn_tex *)g2h(b->tex[i]);
+-    hos_log("nvn: window of %d textures (%d active), %dx%d format %#x", o->ntex, o->active, (int)o->tex[0]->d.width,
+-            (int)o->tex[0]->d.height, o->tex[0]->d.format);
++    for (int i = 0; i < o->ntex; i++) o->tex[i] = b->tex[i];
++    const nvn_tex *t0 = win_tex(o, 0);
++    hos_log("nvn: window of %d textures (%d active), %dx%d format %#x", o->ntex, o->active, (int)t0->d.width,
++            (int)t0->d.height, t0->d.format);
+     RET(1);
+ }
+ NV(nvnWindowFinalize) {}
+@@ -2276,7 +2445,8 @@ NV(nvnWindowGetCrop) {
+     const nvn_win *o = (const nvn_win *)P(0);
+     NVNrectangle *r = (NVNrectangle *)P(1);
+     if (!o->crop[2] && !o->crop[3] && o->ntex) {
+-        r->x = r->y = 0, r->width = (int)o->tex[0]->d.width, r->height = (int)o->tex[0]->d.height;
++        const nvn_tex *t0 = win_tex(o, 0);
++        r->x = r->y = 0, r->width = (int)t0->d.width, r->height = (int)t0->d.height;
+         return;
+     }
+     r->x = o->crop[0], r->y = o->crop[1], r->width = o->crop[2], r->height = o->crop[3];
+@@ -2303,7 +2473,7 @@ NV(nvnQueuePresentTexture) {
+     held_flush();   /* (a present flushes the queue) */
+     {
+         const int away = hos_vcore_away();
+-        rx_nvn_present(o->tex[i], o->crop);
++        rx_nvn_present(win_tex(o, i), o->crop);
+         if (away) hos_vcore_back();
+     }
+     o->presents++;
+@@ -2325,7 +2495,7 @@ NV(nvnProgramInitializeFromBuilder) {
+     nvn_prog *o = (nvn_prog *)P(0);
+     memset(o, 0, sizeof *o);
+     o->magic = NVN_MAGIC('P', 'R', 'O', 'G');
+-    RET(b->data ? set_shaders(o, b->n, (const uint8_t *)GP(b->data), 16) : 1);
++    RET(b->data ? set_shaders(o, b->n, (const uint8_t *)gw(b->data, b->n > 0 && b->n <= 6 ? 16ull * (uint32_t)b->n : 0), 16) : 1);
+ }
+ 
+ /* command buffer modes the replay has no use for */
+diff --git a/tests/run_all.py b/tests/run_all.py
+index 0d533e13..7b8be9b3 100644
+--- a/tests/run_all.py
++++ b/tests/run_all.py
+@@ -56,6 +56,7 @@ ARGS = {
+     "tests/test_output_resolution.py": ["--cxx", "{cxx}"],
+     "tests/test_widescreen_shapes.py": ["--cc", "gcc"],
+     "tests/test_nvn_buffer_map.py": ["--cc", "gcc"],
++    "tests/test_nvn_host_tables.py": ["--cc", "gcc"],
+     "tests/test_startup_progress.py": ["--cxx", "g++"],
+     "tests/test_audio_voice_biquad.py": ["--cc", "gcc"],
+     "tests/test_audio_output_menu.py": ["--cxx", "g++"],
+diff --git a/tests/test_nvn_buffer_map.py b/tests/test_nvn_buffer_map.py
+index 03fa570e..b43b27c4 100644
+--- a/tests/test_nvn_buffer_map.py
++++ b/tests/test_nvn_buffer_map.py
+@@ -40,15 +40,16 @@ def main():
+ typedef struct { uint64_t x[32]; } Ctx;
+ typedef struct {
+     uint32_t magic, flags;
+-    uint8_t *mem;
++    uint64_t mem;
+     uint64_t size, gpu;
+-    void *vmap;
++    uint64_t reserved;
+ } nvn_pool;
+ typedef struct { uint32_t magic; nvn_pool *pool; int64_t off; uint64_t size; } nvn_buffer;
+ #define GP(a) ((void *)(uintptr_t)(a))
+ #define P(i) ((void *)(c->x[i] ? GP(c->x[i]) : NULL))
+ #define RET(v) (c->x[0] = (uint64_t)(v))
+ #define RETP(p) RET((uint64_t)(uintptr_t)(p))
++#define POOL(p) ((const nvn_pool *)(p))
+ #define NV(name) static void n_##name(Ctx *c, void *u_)
+ 
+ /* Single-threaded fixture: the host lock and allocator are stand-ins, not tested implementations. */
+@@ -108,12 +109,12 @@ int main(int argc, char **argv) {
+         unsigned before = allocation_count;
+         uint8_t memory[32] = {0};
+         nvn_pool pool = {0};
+-        pool.mem = memory;
++        pool.mem = (uint64_t)(uintptr_t)memory;
+         buffer.pool = &pool;
+         buffer.off = 7;
+         buffer.size = 8;
+         require(map(&buffer) == memory + 7, "a pooled map changed its pointer or offset");
+-        pool.mem = NULL;
++        pool.mem = 0;
+         require(map(&buffer) == NULL, "a pool without CPU memory must remain unmapped");
+         require(map(NULL) == NULL, "a null buffer object must remain unmapped");
+         require(allocation_count == before, "pooled or null inputs allocated scratch");
+diff --git a/tests/test_nvn_host_tables.py b/tests/test_nvn_host_tables.py
+new file mode 100644
+index 00000000..2094c069
+--- /dev/null
++++ b/tests/test_nvn_host_tables.py
+@@ -0,0 +1,167 @@
++"""The native NVN layer keeps its host pointers in host tables, and checks guest ranges against the guest window.
++
++Compiles the real functions from host/nvn_native.c and host/hos.h (the guest window range check, the command
++buffers' slot table, the recording handle set) against a small guest window of test memory, with the real object
++layouts of gpu/render/rx_nvn.h. Checks:
++
++- a guest range is accepted only inside the window, including ranges that wrap around;
++- a command buffer's recording buffer is found through its own slot only: a slot number another object owns, or one
++  out of range, gets the object a new slot and never another object's buffer;
++- Finalize gives the slot back, and Initialize again without Finalize reuses nothing of another object;
++- a recording handle is live only while it is in the set (added, found, removed with others still found after the
++  removal moved them).
++
++No game or GPU is involved.
++
++python -I -B tests/test_nvn_host_tables.py [--cc gcc]
++"""
++import argparse
++import importlib.util
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--cc", default="clang")
++    args = parser.parse_args()
++    spec = importlib.util.spec_from_file_location("null_pool_fixture", ROOT / "tests/test_nvn_null_pool.py")
++    helpers = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(helpers)
++    block = helpers.block
++    nvn = (ROOT / "host/nvn_native.c").read_text(encoding="utf-8")
++    hos = (ROOT / "host/hos.h").read_text(encoding="utf-8")
++    start = nvn.index("typedef struct { uint64_t owner; uint8_t *seg, *cur, *end; } cmd_rec;")
++    table_decls = nvn[start:nvn.index("static cmd_rec *cmd_slot(", start)]
++    live_decls_start = nvn.index("static uint64_t *live_handles;")
++    live_decls = nvn[live_decls_start:nvn.index("static void live_handle_add(", live_decls_start)]
++    pieces = [
++        block(hos, "static inline void *hos_guest_range("),
++        block(nvn, "static void *gw("),
++        block(nvn, "static const void *in_window("),
++        table_decls,
++        block(nvn, "static cmd_rec *cmd_slot("),
++        block(nvn, "static cmd_rec *cmd_adopt("),
++        block(nvn, "static cmd_rec *cmd_host("),
++        "static volatile LONG64 seg_bytes, seg_count;",
++        block(nvn, "static void cmd_release("),
++        live_decls,
++        block(nvn, "static void live_handle_add("),
++        block(nvn, "static int live_handle_has("),
++        block(nvn, "static void live_handle_remove("),
++    ]
++    fixture = r'''#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++#include <setjmp.h>
++#include "rx_nvn.h"
++
++#define WINDOW (1u << 20)
++static uint8_t *A64_MEM;
++#define GP(a) ((void *)(A64_MEM + (uint64_t)(a)))
++#define HOS_SPACE_END ((uint64_t)WINDOW)
++typedef int SRWLOCK;
++typedef long LONG;
++typedef long long LONG64;
++#define SRWLOCK_INIT 0
++static void AcquireSRWLockExclusive(SRWLOCK *l) { (void)l; }
++static void ReleaseSRWLockExclusive(SRWLOCK *l) { (void)l; }
++static LONG InterlockedIncrement(volatile LONG *v) { return ++*v; }
++static LONG64 InterlockedAdd64(volatile LONG64 *v, LONG64 d) { return *v += d; }
++static LONG64 InterlockedIncrement64(volatile LONG64 *v) { return ++*v; }
++static LONG64 InterlockedDecrement64(volatile LONG64 *v) { return --*v; }
++static void hos_log(const char *f, ...) { (void)f; }
++static jmp_buf died;
++static int dying;
++static void die(const char *fmt, ...) { (void)fmt; if (dying) longjmp(died, 1); fprintf(stderr, "unexpected die\n"); exit(3); }
++static uint64_t h2g(const void *p) { return p ? (uint64_t)((const uint8_t *)p - A64_MEM) : 0; }
++#define POOL_MAX 26
++static int pool_off(void) { return 0; }
++static unsigned pool_class(size_t n) { (void)n; return 0; }
++static int puts_count;
++static void pool_put(void *b, unsigned c) { (void)c; free(b); puts_count++; }
++''' + "\n".join(pieces) + r'''
++static void require(int ok, const char *m) { if (!ok) { fprintf(stderr, "FAIL: %s\n", m); exit(1); } }
++static int dies(void *(*f)(uint64_t, uint64_t), uint64_t a, uint64_t n) {
++    dying = 1;
++    if (setjmp(died)) { dying = 0; return 1; }
++    f(a, n);
++    dying = 0;
++    return 0;
++}
++int main(void) {
++    A64_MEM = calloc(1, WINDOW);
++    require(A64_MEM != NULL, "test window");
++    /* the guest window */
++    require(hos_guest_range(0x1000, 16) == A64_MEM + 0x1000, "a range inside the window");
++    require(hos_guest_range(WINDOW - 16, 16) != NULL, "a range ending at the window's end");
++    require(hos_guest_range(WINDOW - 16, 17) == NULL, "a range past the window's end");
++    require(hos_guest_range(WINDOW, 0) == NULL, "an address at the window's end");
++    require(hos_guest_range(~0ull - 8, 16) == NULL, "a range that wraps around");
++    require(hos_guest_range(0x1000, ~0ull) == NULL, "a size that wraps around");
++    require(dies(gw, ~0ull - 0x100, 8), "gw accepted an address below the window");
++    require(!dies(gw, 0x2000, 8), "gw refused a range inside the window");
++    require(in_window(A64_MEM + 0x100, 8) == A64_MEM + 0x100, "in_window refused an object in the window");
++    dying = 1;
++    if (!setjmp(died)) { in_window(A64_MEM - 64, 8); require(0, "in_window accepted a pointer below the window"); }
++    dying = 0;
++
++    /* command buffers: a slot names its object */
++    nvn_cmd *a = (nvn_cmd *)GP(0x4000), *b = (nvn_cmd *)GP(0x5000);
++    cmd_rec *ra = cmd_adopt(a), *rb = cmd_adopt(b);
++    require(ra != rb && a->slot && b->slot && a->slot != b->slot, "two command buffers share a slot");
++    ra->seg = ra->cur = malloc(64), ra->end = ra->seg + 64;
++    require(cmd_host(a) == ra, "a command buffer lost its own slot");
++    const uint32_t a_slot = a->slot;
++    b->slot = a_slot;   /* b's memory names a's slot */
++    cmd_rec *forged = cmd_host(b);
++    require(forged != ra && b->slot != a_slot && forged->seg == NULL, "a command buffer got another one's recording buffer");
++    a->slot = 0x7fffffffu;   /* out of range */
++    cmd_rec *fresh = cmd_host(a);
++    require(fresh != ra && fresh->seg == NULL, "an out-of-range slot was used");
++    a->slot = a_slot;
++    require(cmd_host(a) == ra, "the object's own slot was not found again");
++    puts_count = 0;
++    cmd_release(a);
++    require(puts_count == 1 && a->slot == 0 && ra->owner == 0, "Finalize did not give the slot and buffer back");
++    b->slot = a_slot;   /* a freed slot is no one's */
++    require(cmd_host(b) != NULL && cmd_host(b)->seg == NULL, "a freed slot's buffer was used");
++
++    /* recording handles */
++    uint64_t h[5000];
++    for (int i = 0; i < 5000; i++) { h[i] = 0x7f0000000000ull + (uint64_t)i * 0x40; live_handle_add(h[i]); }
++    for (int i = 0; i < 5000; i++) require(live_handle_has(h[i]), "a live handle was not found");
++    require(!live_handle_has(0x7f0000000008ull) && !live_handle_has(0) && !live_handle_has(0x1234),
++            "a handle that was never made counts as live");
++    for (int i = 0; i < 5000; i += 3) live_handle_remove(h[i]);
++    for (int i = 0; i < 5000; i++) require(live_handle_has(h[i]) == (i % 3 != 0), "removing handles lost others");
++    require(nlive == 5000 - 1667, "the live count");
++    puts("PASS: guest window ranges, command buffer slots by owner, live recording handles");
++    return 0;
++}
++'''
++    cc = shutil.which(args.cc)
++    if not cc:
++        raise SystemExit("test_nvn_host_tables: no C compiler %r (pass --cc)" % args.cc)
++    with tempfile.TemporaryDirectory(prefix="nvn-host-tables-") as temporary:
++        path = Path(temporary)
++        authored = path / "fixture.c"
++        executable = path / "fixture.exe"
++        authored.write_text(fixture, encoding="utf-8")
++        subprocess.run([cc, "-std=gnu11", "-O1", "-fno-strict-aliasing", "-I", str(ROOT / "gpu/render"), str(authored),
++                        "-o", str(executable)], check=True)
++        result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)
++        print(result.stdout, end="")
++        if result.returncode:
++            print(result.stderr, end="")
++            raise SystemExit("test_nvn_host_tables: failed (exit %d)" % result.returncode)
++
++
++if __name__ == "__main__":
++    main()
