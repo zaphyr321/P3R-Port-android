@@ -532,6 +532,46 @@ def shdump2(s):
     return s
 edit("runtime/src/nnsdk/nvn/program.cpp", shdump2, "shader fail dump x400 + ctrl fields")
 
+# 18) Diagnostic: raw ShaderData array at nvnProgramSetShaders (NVN2 may lay it out differently / put the code offset in the
+# control section). Logs 48 bytes per stage + the memory pool that contains `code`, and dumps 4 KB of code AT THAT MOMENT.
+SETDIAG = r"""    {
+        static std::atomic<int> diag_calls{0};
+        const int dc = diag_calls++;
+        if (dc < 40) {
+            const uint8_t* raw = reinterpret_cast<const uint8_t*>(stages);
+            for (int k = 0; k < count && k < 6; k++) {
+                char hex[3 * 48 + 1];
+                size_t len = 0;
+                for (int i = 0; i < 48; i++) len += snprintf(hex + len, sizeof hex - len, "%02x ", raw[k * 16 + i]);
+                const uint64_t addr = stages[k].code;
+                const void* base = nullptr;
+                size_t psize = 0;
+                nvn::g_memory_pools.find_if([&](const void*, const nvn::MemoryPool& mp) {
+                    auto st = reinterpret_cast<uint64_t>(mp.storage);
+                    if (addr < st || addr >= st + mp.size) return false;
+                    base = mp.storage;
+                    psize = mp.size;
+                    return true;
+                });
+                NVN_LOG("  setshaders #%d count=%d etapa %d: code=0x%llx control=%p pool=%p+0x%llx (tam 0x%zx) raw16x3: %s\n", dc, count, k,
+                        static_cast<unsigned long long>(addr), stages[k].control, base,
+                        static_cast<unsigned long long>(base ? addr - reinterpret_cast<uint64_t>(base) : 0), psize, hex);
+                char nm[48];
+                snprintf(nm, sizeof nm, "set%d_%d", dc, k);
+                dump_code(addr, nm);
+                if (stages[k].control) dump_code(reinterpret_cast<uint64_t>(stages[k].control), std::string(nm) + "_ctrl");
+            }
+        }
+    }
+"""
+def setdiag(s):
+    if "setshaders #%d" in s: return s
+    a = "    nvn::Program* p = g_programs.get(program);\n    if (!p) return 0;\n    for (nvn::ProgramStage& s : p->stages) {"
+    if a not in s: return None
+    head = "    nvn::Program* p = g_programs.get(program);\n    if (!p) return 0;\n"
+    return s.replace(a, head + SETDIAG + "    for (nvn::ProgramStage& s : p->stages) {", 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", setdiag, "SetShaders raw diag")
+
 # 16) FHeartBeatThread (UE's hang watchdog) segfaults at 0x3 after ~33 s because the game thread is not progressing: park that
 # thread instead of dying (and dump the code around pc once, to see what it dereferences).
 PARK = r"""[[noreturn]] void park_forever() {
