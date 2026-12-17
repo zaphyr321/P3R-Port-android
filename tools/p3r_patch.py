@@ -510,6 +510,28 @@ def shdump(s):
     return s.replace(a, a + SHDUMP, 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", shdump, "shader header hexdump")
 
+# 17) One diagnostic build for the NVN2 shader format: dump up to 400 rejected shaders (code+control) and log, for EVERY
+# rejection, the control fields that locate the code end (ctrl+0x700..0x710) and an FNV hash of the first 4 KB of code.
+SHDUMP2 = r"""        {
+            const uint8_t* cc = reinterpret_cast<const uint8_t*>(out.code);
+            const uint8_t* ct = reinterpret_cast<const uint8_t*>(out.control);
+            uint64_t hh = 0xcbf29ce484222325ULL;
+            uint32_t w[4] = {0, 0, 0, 0};
+            if (cc) for (int i = 0; i < 4096; i++) hh = (hh ^ cc[i]) * 0x100000001b3ULL;
+            if (ct) memcpy(w, ct + 0x700, 16);
+            const char* dd = getenv("NIER_DATA");
+            NVN_LOG("  fallo %d: code=%p ctrl=%p hash4k=%016llx c700=%08x %08x %08x %08x dir=%s/shaders\n", n, static_cast<const void*>(cc),
+                    static_cast<const void*>(ct), static_cast<unsigned long long>(hh), w[0], w[1], w[2], w[3], dd ? dd : "/sdcard/NieR");
+        }
+"""
+def shdump2(s):
+    if "hash4k=" in s: return s
+    a = '        if (n < 32) {\n            dump_code(out.code, "fallo"'
+    if a not in s: return None
+    s = s.replace(a, SHDUMP2 + a.replace("n < 32", "n < 400"), 1)
+    return s
+edit("runtime/src/nnsdk/nvn/program.cpp", shdump2, "shader fail dump x400 + ctrl fields")
+
 # 16) FHeartBeatThread (UE's hang watchdog) segfaults at 0x3 after ~33 s because the game thread is not progressing: park that
 # thread instead of dying (and dump the code around pc once, to see what it dereferences).
 PARK = r"""[[noreturn]] void park_forever() {
