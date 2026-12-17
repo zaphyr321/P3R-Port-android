@@ -491,5 +491,24 @@ def libm(s):
     return s.replace(a, a + "    " + ", ".join(f"S({n})" for n in names) + ",\n", 1)
 edit("runtime/src/loader/host_symbols.c", libm, "libm host symbols")
 
+# 15) Shaders are rejected ("no es código NVN": first word != 0x12345678). Log their first bytes to identify the NVN2 format.
+SHDUMP = r"""        if (n < 6) {
+            for (int which = 0; which < 2; which++) {
+                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(which ? reinterpret_cast<uint64_t>(out.control) : out.code);
+                if (!bytes) continue;
+                char hex[3 * 160 + 1];
+                size_t len = 0;
+                for (int i = 0; i < 160; i++) len += snprintf(hex + len, sizeof hex - len, "%02x ", bytes[i]);
+                NVN_LOG("  shader %d %s (%p): %s\n", n, which ? "control" : "codigo", static_cast<const void*>(bytes), hex);
+            }
+        }
+"""
+def shdump(s):
+    if "codigo\" " in s and "shader %d %s (%p)" in s: return s
+    a = '        NVN_LOG("shader %d no se pudo traducir: %s\\n", n, out.shader.error.c_str());\n'
+    if a not in s: return None
+    return s.replace(a, a + SHDUMP, 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", shdump, "shader header hexdump")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
