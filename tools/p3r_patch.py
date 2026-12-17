@@ -510,5 +510,41 @@ def shdump(s):
     return s.replace(a, a + SHDUMP, 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", shdump, "shader header hexdump")
 
+# 16) FHeartBeatThread (UE's hang watchdog) segfaults at 0x3 after ~33 s because the game thread is not progressing: park that
+# thread instead of dying (and dump the code around pc once, to see what it dereferences).
+PARK = r"""[[noreturn]] void park_forever() {
+    for (;;) pause();
+}
+std::atomic<int> g_park_logged{0};
+bool park_if_heartbeat(mcontext_t& mc) {
+    char name[32] = "?";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    if (strncmp(name, "FHeartBeat", 10) != 0) return false;
+    if (g_park_logged.fetch_add(1) == 0) {
+        fprintf(stdout, "[hilo] '%s' tuvo un SIGSEGV en %s; se aparca (es el vigilante de bloqueos de Unreal)\n", name,
+                describe_addr(mc.pc).c_str());
+        dump_words(stdout, "codigo alrededor de pc (pc-0x40)", (mc.pc & ~uintptr_t{3}) - 0x40, 32);
+        fprintf(stdout, "  x0..x9: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n", (unsigned long long)mc.regs[0],
+                (unsigned long long)mc.regs[1], (unsigned long long)mc.regs[2], (unsigned long long)mc.regs[3],
+                (unsigned long long)mc.regs[4], (unsigned long long)mc.regs[5], (unsigned long long)mc.regs[6],
+                (unsigned long long)mc.regs[7], (unsigned long long)mc.regs[8], (unsigned long long)mc.regs[9]);
+        fflush(stdout);
+    }
+    mc.pc = reinterpret_cast<uint64_t>(&park_forever);
+    mc.regs[30] = 0;
+    return true;
+}
+
+"""
+def park(s):
+    if "park_if_heartbeat" in s: return s
+    a = "std::atomic<uint64_t> g_watch_page{0};"
+    b = "    if (sig == SIGSEGV && try_recover_bad_jump(mc, info)) return;\n"
+    if a not in s or b not in s or "void dump_words(" not in s: return None
+    if "#include <unistd.h>" not in s: s = s.replace("#include <cstring>\n", "#include <cstring>\n#include <unistd.h>\n", 1)
+    s = s.replace(a, PARK + a, 1)
+    return s.replace(b, b + "    if (sig == SIGSEGV && park_if_heartbeat(mc)) return;\n", 1)
+edit("runtime/src/loader/crash.cpp", park, "park FHeartBeatThread")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
