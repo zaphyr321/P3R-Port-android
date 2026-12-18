@@ -1090,7 +1090,7 @@ def progress_log(s):
                         static_cast<unsigned long long>(pg_frame), pg_draws, pg_px.size(), pg_scr, pg_maxw, pg_maxh);
             if (pg_frame % 120 == 0 && pg_frame > 0) fflush(stdout);  // stdout va por bloques de 64 KB: sin esto el log se queda en el búfer
             { static int pg_last = -1, pg_trig = 0;
-              if (pg_frame >= 100 && pg_last >= 0 && pg_draws != pg_last && pg_trig < 3 && frame_ >= nvn::nvn2::g_trace_from + 2) {
+              if (pg_frame >= 100 && pg_last >= 0 && (pg_draws * 2 >= pg_last * 3 || pg_draws * 3 <= pg_last * 2) && pg_trig < 3 && frame_ >= nvn::nvn2::g_trace_from + 2) {
                   pg_trig++; nvn::nvn2::g_trace_from = frame_;
                   NVN_LOG("progreso P3R: cambia el nº de draws (%d -> %d) en el frame %llu; traza completa de ese frame y el siguiente\n", pg_last, pg_draws, static_cast<unsigned long long>(frame_));
                   fflush(stdout);
