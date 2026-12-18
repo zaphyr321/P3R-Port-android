@@ -965,5 +965,33 @@ def all_samplers(s):
     return s.replace(a, b + a, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", all_samplers, "executor.cpp: todos los samplers del pool en el set 2")
 
+# 24) DIAGNÓSTICO P3R: la sonda de 16x9 texels de la textura presentada (la del detector de destellos) queda activa con
+# NVN2 y registra el brillo medio/máximo cada 120 presents: dice si la pantalla es negra de verdad o hay imagen.
+def probe_stats(s):
+    if "sonda P3R" in s: return s
+    a1 = "    int yellow = 0;\n    for (int k = 0; k < kProbeW * kProbeH; k++) {\n"
+    a2 = "        yellow += r >= t.r && g >= t.g && b <= t.b && r - b >= t.rb;\n    }\n"
+    a3 = '    if (t && NVN_FLAG("captura_destello")) record_probe(probe, slot.cmd, *t, w.crop);'
+    if s.count(a1) != 1 or s.count(a2) != 1 or s.count(a3) != 1: return None
+    s = s.replace(a1, "    int yellow = 0, lit = 0;\n    float sum_r = 0, sum_g = 0, sum_b = 0, peak = 0;\n    for (int k = 0; k < kProbeW * kProbeH; k++) {\n", 1)
+    s = s.replace(a2, """        yellow += r >= t.r && g >= t.g && b <= t.b && r - b >= t.rb;
+        sum_r += r, sum_g += g, sum_b += b;
+        peak = std::max(peak, std::max(r, std::max(g, b)));
+        lit += (r + g + b) > 6.0f;
+    }
+    {  // sonda P3R
+        static int calls = 0;
+        if (calls++ % 120 == 0)
+            NVN_LOG("sonda P3R (present %d): medio R%.1f G%.1f B%.1f, máximo %.0f, %d de %d muestras con luz (formato %d)\\n", calls,
+                    sum_r / (kProbeW * kProbeH), sum_g / (kProbeW * kProbeH), sum_b / (kProbeW * kProbeH), peak, lit,
+                    kProbeW * kProbeH, static_cast<int>(p.format));
+    }
+""", 1)
+    s = s.replace(a3, '    if (t && (NVN_FLAG("captura_destello") || nvn::nvn2::g_features)) record_probe(probe, slot.cmd, *t, w.crop);', 1)
+    if '#include "nnsdk/nvn/nvn2_bindless.h"' not in s:
+        s = s.replace('#include "nnsdk/nvn/nvn.h"\n', '#include "nnsdk/nvn/nvn.h"\n#include "nnsdk/nvn/nvn2_bindless.h"\n', 1)
+    return s
+edit("runtime/src/nnsdk/nvn/window.cpp", probe_stats, "window.cpp: sonda de brillo de la pantalla (P3R)")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
