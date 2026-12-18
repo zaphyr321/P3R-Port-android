@@ -777,6 +777,9 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
     if (tcache.empty()) tcache.assign(max_t, {}), scache.assign(max_s, VK_NULL_HANDLE);
     static uint64_t total_tex = 0, total_smp = 0, calls = 0, misses = 0;
     calls++;
+    static int traced = 0;  // DIAGNÓSTICO: detalle completo de los 8 primeros draws NVN2, solo las escrituras hasta el 40
+    const bool full = traced < 8, brief = traced < 40;
+    if (brief) traced++;
     // target -> (binding del set 2, Shader::TextureType para sampled_view); -1: sin descriptor (multimuestra, búfer)
     auto kind_of = [](int target, int* tt) {
         switch (target) {
@@ -803,34 +806,61 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
             const size_t n = std::min<uint64_t>(u.size, sizeof words) / 4;
             if (!n || !safe_read(words, reinterpret_cast<const void*>(u.address), n * 4)) continue;
             seen_banks |= 1u << index;
+            if (brief)
+                NVN_LOG("nvn2 draw %llu: %s shader %016llx lee c%u (ubo%d, %llu bytes enlazados, %zu palabras vistas)\n",
+                        static_cast<unsigned long long>(calls), nvnshader::stage_name(static_cast<Stage>(s)),
+                        static_cast<unsigned long long>(stages[s]->print), r.cbuf_index, index,
+                        static_cast<unsigned long long>(u.size), n);
+            int shown = 0;
             for (size_t k = 0; k < n; k++) {
                 const uint32_t w = words[k];
                 if (!w || w == 0xFFFFFFFFu) continue;
                 const uint32_t id = w & 0xFFFFF, sid = w >> 20;
-                if (id >= max_t || id >= st_.texture_pool->textures.size()) continue;
+                const bool say = full && shown < 40;
+                auto why = [&](const char* msg) {
+                    if (say) {
+                        shown++;
+                        NVN_LOG("  c%u+0x%zx handle %08x -> tex %u / samp %u: %s\n", r.cbuf_index, k * 4, w, id, sid, msg);
+                    }
+                };
+                if (id >= max_t || id >= st_.texture_pool->textures.size()) { why("tex fuera del pool"); continue; }
                 const TexturePoolEntry& e = st_.texture_pool->textures[id];
                 Texture* t = e.texture;
-                if (!t) continue;
+                if (!t) { why("entrada del pool de texturas vacía"); continue; }
                 TextureViewDesc v = e.view;
                 alias_to_target(t, v);
                 int tt = 0;
                 const int kind = t ? kind_of(t->desc.target, &tt) : -1;
-                if (kind < 0) continue;
+                if (kind < 0) { why("target sin descriptor en el set 2"); continue; }
                 prepare_sampled(*t);
                 VkImageView iv = sampled_view(t, v, static_cast<uint32_t>(tt));
-                if (iv && tcache[id][kind] != iv) {
+                const bool is_dummy = !t->image || iv == dummy_view(static_cast<uint32_t>(tt));
+                const bool wrote = iv && tcache[id][kind] != iv;
+                if (wrote) {
                     nvn::nvn2::update_texture(id, kind, iv);
                     tcache[id][kind] = iv;
                     total_tex++;
                 }
+                VkSampler sm = VK_NULL_HANDLE;
+                bool smp_default = true, smp_wrote = false;
                 if (sid < max_s && st_.sampler_pool && sid < st_.sampler_pool->samplers.size()) {
-                    VkSampler sm = sampler(st_.sampler_pool->samplers[sid]);
+                    Sampler* so = st_.sampler_pool->samplers[sid];
+                    smp_default = !so;
+                    sm = sampler(so);
                     if (sm && scache[sid] != sm) {
                         nvn::nvn2::update_sampler(sid, sm);
                         scache[sid] = sm;
                         total_smp++;
+                        smp_wrote = true;
                     }
                 }
+                if (say || (brief && (wrote || smp_wrote)))
+                    NVN_LOG("  c%u+0x%zx handle %08x -> tex %u (%dx%d fmt 0x%x target %d, binding %d) vista %p%s%s | samp %u %p%s%s\n",
+                            r.cbuf_index, k * 4, w, id, t->desc.width, t->desc.height, t->desc.format, t->desc.target, kind,
+                            reinterpret_cast<void*>(iv), is_dummy ? " DUMMY" : "", wrote ? " (escrita)" : " (ya estaba)", sid,
+                            reinterpret_cast<void*>(sm), smp_default ? " (sin entrada: sampler por defecto)" : "",
+                            smp_wrote ? " (escrito)" : " (ya estaba)");
+                if (say) shown++;
             }
         }
     }
@@ -858,6 +888,34 @@ def ex_sync(s):
     if "#include <array>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <array>\n", 1)
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", ex_sync, "executor.cpp: nvn2_sync (set 2 desde handles de UBO)")
+
+# 22) DIAGNÓSTICO: registro de texturas y samplers (id, objeto, tamaño). La vista de Vulkan no se crea aquí (se hace al usar).
+def tex_reg_log(s):
+    if "registro P3R textura" in s: return s
+    a = "    p->textures[id] = {registered, view ? *view : TextureViewDesc{}};\n"
+    if a not in s: return None
+    b = a + """    {
+        static int n = 0, logged = 0;
+        n++;
+        if (nvn::first_times(logged, 60) || n % 2000 == 0)
+            NVN_LOG("registro P3R textura #%d: id %d -> %p %s (vista de Vulkan: diferida, se crea al usar)\\n", n, id,
+                    static_cast<void*>(registered),
+                    registered ? (registered->desc.target == nvn::kTargetBuffer ? "buffer" : "textura") : "SIN OBJETO");
+    }
+"""
+    s = s.replace(a, b, 1)
+    a2 = "    p->samplers[id] = g_samplers.get(sampler);\n"
+    if a2 not in s: return None
+    b2 = a2 + """    {
+        static int n = 0, logged = 0;
+        n++;
+        if (nvn::first_times(logged, 40) || n % 2000 == 0)
+            NVN_LOG("registro P3R sampler #%d: id %d -> %p%s\\n", n, id, static_cast<void*>(p->samplers[id]),
+                    p->samplers[id] ? "" : " (SIN OBJETO: sampler por defecto)");
+    }
+"""
+    return s.replace(a2, b2, 1)
+edit("runtime/src/nnsdk/nvn/texture.cpp", tex_reg_log, "texture.cpp: log de registro de texturas y samplers")
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
