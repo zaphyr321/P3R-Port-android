@@ -1057,6 +1057,7 @@ def progress_log(s):
             if (pg_frame % 120 == 0 && pg_frame > 0)
                 NVN_LOG("progreso P3R frame %llu: %d draws, %zu pixel shaders distintos, %d draws a 0x25, mayor RT %ux%u\n",
                         static_cast<unsigned long long>(pg_frame), pg_draws, pg_px.size(), pg_scr, pg_maxw, pg_maxh);
+            if (pg_frame % 120 == 0 && pg_frame > 0) fflush(stdout);  // stdout va por bloques de 64 KB: sin esto el log se queda en el búfer
             pg_frame = frame_; pg_draws = 0; pg_scr = 0; pg_maxw = pg_maxh = 0; pg_px.clear();
         }
         pg_draws++;
@@ -1067,7 +1068,7 @@ def progress_log(s):
             if (pc->desc.format == 0x25) pg_scr++;
             if (pc->desc.width * pc->desc.height > pg_maxw * pg_maxh) { pg_maxw = pc->desc.width; pg_maxh = pc->desc.height; }
         }
-        if (pg_draws > 120 && !pg_big) { pg_big = true; NVN_LOG("progreso P3R: primer frame con más de 120 draws = %llu\n", static_cast<unsigned long long>(frame_)); }
+        if (pg_draws > 120 && !pg_big) { pg_big = true; NVN_LOG("progreso P3R: primer frame con más de 120 draws = %llu\n", static_cast<unsigned long long>(frame_)); fflush(stdout); }
     }
 """
     s = s.replace(a, g, 1)
