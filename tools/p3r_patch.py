@@ -993,5 +993,49 @@ def probe_stats(s):
     return s
 edit("runtime/src/nnsdk/nvn/window.cpp", probe_stats, "window.cpp: sonda de brillo de la pantalla (P3R)")
 
+# 25) DIAGNÓSTICO P3R: resumen de dos frames (300 y 301): cada draw con su vertex/pixel shader, el render target y si se
+# dibujó o se saltó, y cada dispatch con su compute. Dice qué pasa con el pase que debería escribir la pantalla.
+def draw_trace(s):
+    if "traza P3R" in s: return s
+    a1 = "void Executor::draw(const cmd::Draw& in) {\n"
+    a2 = "void Executor::dispatch(const cmd::Dispatch& v) {\n"
+    if s.count(a1) != 1 or s.count(a2) != 1: return None
+    g1 = r"""void Executor::draw(const cmd::Draw& in) {
+    static int p3r_n = 0;
+    const bool p3r_on = nvn::nvn2::g_features && frame_ >= 300 && frame_ < 302 && p3r_n < 800;
+    const uint64_t p3r_sk0 = skipped_draws_;
+    struct P3rGuard {
+        std::function<void()> f;
+        bool on;
+        ~P3rGuard() { if (on) f(); }
+    } p3r_guard{[&] {
+        p3r_n++;
+        std::string shown;
+        for (int s = 0; s < kStages; s++) {
+            if (!st_.stages[s]) continue;
+            char b[64];
+            snprintf(b, sizeof b, " %s=%016llx", nvnshader::stage_name(static_cast<Stage>(s)),
+                     static_cast<unsigned long long>(st_.stages[s]->print));
+            shown += b;
+        }
+        const Texture* c0 = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+        NVN_LOG("traza P3R frame %llu draw %d:%s | %d colores %ux%u fmt 0x%x | %s\n", static_cast<unsigned long long>(frame_), p3r_n,
+                shown.c_str(), static_cast<int>(st_.rt.count), c0 ? c0->desc.width : 0, c0 ? c0->desc.height : 0,
+                c0 ? c0->desc.format : 0, skipped_draws_ != p3r_sk0 ? "SALTADO" : "dibujado");
+    }, p3r_on};
+"""
+    g2 = r"""void Executor::dispatch(const cmd::Dispatch& v) {
+    if (nvn::nvn2::g_features && frame_ >= 300 && frame_ < 302) {
+        static int n = 0;
+        const ProgramStage* cs0 = st_.stages[static_cast<int>(Stage::Compute)];
+        if (n++ < 300) NVN_LOG("traza P3R frame %llu dispatch %d: compute %016llx\n", static_cast<unsigned long long>(frame_), n,
+                               static_cast<unsigned long long>(cs0 ? cs0->print : 0));
+    }
+"""
+    s = s.replace(a1, g1, 1).replace(a2, g2, 1)
+    if "#include <functional>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <functional>\n", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", draw_trace, "executor.cpp: traza de dos frames (P3R)")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
