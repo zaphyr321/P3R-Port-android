@@ -1029,6 +1029,37 @@ def draw_trace(s):
         NVN_LOG("traza P3R frame %llu draw %d:%s | %d colores %ux%u fmt 0x%x | %s\n", static_cast<unsigned long long>(frame_), p3r_n,
                 shown.c_str(), static_cast<int>(st_.rt.count), c0 ? c0->desc.width : 0, c0 ? c0->desc.height : 0,
                 c0 ? c0->desc.format : 0, skipped_draws_ != p3r_sk0 ? "SALTADO" : "dibujado");
+        // Los primeros 3 draws de cada pixel shader: parámetros, estado y datos de entrada (qué hace que salga negro).
+        static std::map<uint64_t, int> seen;
+        const ProgramStage* fps = st_.stages[static_cast<int>(Stage::Fragment)];
+        const ProgramStage* vps = st_.stages[static_cast<int>(Stage::Vertex)];
+        if (fps && vps && seen[fps->print]++ < 3) {
+            NVN_LOG("datos P3R draw %d: count %d first %d inst %d idx %d base_v %d | viewport %.0f,%.0f %.0fx%.0f scissor %d,%d %ux%u (fijado %d) | blend_en 0x%x rt0 src %u/%u dst %u/%u eq %u/%u | mascara 0x%x\n",
+                    p3r_n, in.count, in.first, in.instances, in.index_type, in.base_vertex, st_.viewport.x, st_.viewport.y,
+                    st_.viewport.width, st_.viewport.height, st_.scissor.offset.x, st_.scissor.offset.y, st_.scissor.extent.width,
+                    st_.scissor.extent.height, st_.scissor_set ? 1 : 0, st_.color.blend_enable, st_.blend[0].src_rgb, st_.blend[0].src_alpha,
+                    st_.blend[0].dst_rgb, st_.blend[0].dst_alpha, st_.blend[0].eq_rgb, st_.blend[0].eq_alpha, st_.masks.masks);
+            const BufferRange u3 = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+            float uf[20] = {};
+            if (u3.address && safe_read(uf, reinterpret_cast<const void*>(u3.address), std::min<uint64_t>(u3.size, sizeof uf))) {
+                std::string t;
+                for (int k = 0; k < 20; k++) { char b[24]; snprintf(b, sizeof b, " %g", uf[k]); t += b; }
+                NVN_LOG("datos P3R   c3 del vertex (%llu bytes):%s\n", static_cast<unsigned long long>(u3.size), t.c_str());
+            } else NVN_LOG("datos P3R   c3 del vertex: sin datos legibles (dir %llx, %llu bytes)\n", static_cast<unsigned long long>(u3.address), static_cast<unsigned long long>(u3.size));
+            for (uint32_t k = 0; k < 16 && k < st_.attribs.size(); k++) {
+                if (!(vps->shader.input_generics & (1ull << k))) continue;
+                const VertexAttribState at = st_.attribs[k];
+                const uint32_t stride = at.stream < st_.streams.size() ? st_.streams[at.stream].stride : 0;
+                const BufferRange vb = at.stream < kMaxVertexBuffers ? st_.vertex_buffers[at.stream] : BufferRange{};
+                float vf[12] = {};
+                bool ok = vb.address && safe_read(vf, reinterpret_cast<const void*>(vb.address + at.offset + uint64_t{stride} * std::max(in.first, 0)), sizeof vf);
+                std::string t;
+                for (int j = 0; j < 12; j++) { char b[24]; snprintf(b, sizeof b, " %g", vf[j]); t += b; }
+                NVN_LOG("datos P3R   atributo %u: formato 0x%x stream %u desp %u stride %u buffer %llx (%llu bytes) %s:%s\n", k, at.format, at.stream, at.offset,
+                        stride, static_cast<unsigned long long>(vb.address), static_cast<unsigned long long>(vb.size), ok ? "vertices (float x12)" : "ilegible", ok ? t.c_str() : "");
+            }
+            fflush(stdout);
+        }
     }, p3r_on};
 """
     g2 = r"""void Executor::dispatch(const cmd::Dispatch& v) {
@@ -1079,7 +1110,7 @@ def progress_log(s):
     }
 """
     s = s.replace(a, g, 1)
-    if "#include <set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <set>\n", 1)
+    if "#include <set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <map>\n#include <set>\n", 1)
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", progress_log, "executor.cpp: progreso del juego (P3R)")
 
