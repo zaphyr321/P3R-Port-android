@@ -917,5 +917,53 @@ def tex_reg_log(s):
     return s.replace(a2, b2, 1)
 edit("runtime/src/nnsdk/nvn/texture.cpp", tex_reg_log, "texture.cpp: log de registro de texturas y samplers")
 
+# 23) P3R (NVN2): los shaders hacen OR de la palabra de textura con la de sampler y parten el resultado (id & 0xFFFFF,
+# id >> 20). El handle de sampler separado tiene que ser id << 20 (y el combinado, textura | sampler << 20): el log mostró
+# palabras de sampler como 0x102 (id 258 sin desplazar), que corrompían el id de textura y dejaban BLS[0] siempre.
+def handles_nvn2(s):
+    if "nvn2::g_features ? uint64_t" in s: return s
+    a = "uint64_t nvnDeviceGetSeparateSamplerHandle(const void*, int sampler_id) { return static_cast<uint32_t>(sampler_id); }\n"
+    b = """uint64_t nvnDeviceGetTextureHandle(const void*, int texture_id, int sampler_id) {
+    return uint64_t{static_cast<uint32_t>(sampler_id)} << 32 | static_cast<uint32_t>(texture_id);
+}
+"""
+    if a not in s or b not in s: return None
+    a2 = "uint64_t nvnDeviceGetSeparateSamplerHandle(const void*, int sampler_id) {\n    return nvn::nvn2::g_features ? uint64_t{static_cast<uint32_t>(sampler_id)} << 20 : static_cast<uint32_t>(sampler_id);\n}\n"
+    b2 = """uint64_t nvnDeviceGetTextureHandle(const void*, int texture_id, int sampler_id) {
+    if (nvn::nvn2::g_features)  // NVN2: formato de hardware, textura | sampler << 20
+        return static_cast<uint32_t>(texture_id) | uint64_t{static_cast<uint32_t>(sampler_id)} << 20;
+    return uint64_t{static_cast<uint32_t>(sampler_id)} << 32 | static_cast<uint32_t>(texture_id);
+}
+"""
+    s = s.replace(a, a2, 1).replace(b, b2, 1)
+    # "nvn2::g_features ? uint64_t" marca de idempotencia
+    return s.replace('#include "nnsdk/nvn/nvn.h"\n', '#include "nnsdk/nvn/nvn.h"\n#include "nnsdk/nvn/nvn2_bindless.h"\n', 1)
+edit("runtime/src/nnsdk/nvn/texture.cpp", handles_nvn2, "texture.cpp: handles de sampler NVN2 (<< 20)")
+
+# y el set 2 recibe TODOS los samplers registrados (el id del sampler llega por otra palabra del handle)
+def all_samplers(s):
+    if "todos los samplers del pool" in s: return s
+    a = "    if (!seen_banks) misses++;\n"
+    if s.count(a) != 1: return None
+    b = """    {  // todos los samplers del pool (el id puede llegar OR-eado desde otra palabra, no siempre se ve en un UBO)
+        const auto& sp = st_.sampler_pool;
+        if (sp) {
+            const size_t lim = std::min<size_t>(sp->samplers.size(), max_s);
+            for (size_t sid = 0; sid < lim; sid++) {
+                if (!sp->samplers[sid]) continue;
+                VkSampler sm = sampler(sp->samplers[sid]);
+                if (sm && scache[sid] != sm) {
+                    nvn::nvn2::update_sampler(static_cast<uint32_t>(sid), sm);
+                    scache[sid] = sm;
+                    total_smp++;
+                    if (brief) NVN_LOG("  sampler %zu del pool -> %p (escrito)\\\\n", sid, reinterpret_cast<void*>(sm));
+                }
+            }
+        }
+    }
+"""
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", all_samplers, "executor.cpp: todos los samplers del pool en el set 2")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
