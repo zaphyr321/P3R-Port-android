@@ -759,5 +759,105 @@ def park(s):
     return s.replace(b, b + "    if (sig == SIGSEGV && park_if_heartbeat(mc)) return;\n", 1)
 edit("runtime/src/loader/crash.cpp", park, "park FHeartBeatThread")
 
+# 21) P3R: rellenar el set 2 (texturas/samplers bindless de NVN2) antes de cada draw/dispatch. Los shaders de sm86 leen
+# handles (id | sampler << 20) de los uniform buffers del juego (p. ej. banco c16 = UBO 13) y los usan de índice.
+NVN2_SYNC_DECL = "    void nvn2_sync(const ProgramStage* const* stages);  // P3R: set 2 desde los handles de los UBO\n"
+NVN2_SYNC_DEF = r"""
+// P3R (NVN2): los shaders traducidos por sm86 indexan BLT*[id & 0xFFFFF] y BLS[id >> 20] con handles que leen de los
+// uniform buffers del juego. Se recorren los UBO que el shader declara (primeros 8 KB) y cada palabra que parezca un
+// handle de una textura registrada se escribe en el set 2 (solo si cambió). Un falso positivo solo cuesta un descriptor.
+void Executor::nvn2_sync(const ProgramStage* const* stages) {
+    static const bool off = NVN_FLAG("sin_nvn2_sync");
+    bool any = false;
+    for (int s = 0; s < kStages; s++) any |= stages[s] && stages[s]->shader.nvn2;
+    if (!any || off || !nvn::nvn2::g_features || !nvn::nvn2::ensure_init() || !st_.texture_pool) return;
+    static std::vector<std::array<VkImageView, 7>> tcache;
+    static std::vector<VkSampler> scache;
+    const uint32_t max_t = nvn::nvn2::max_textures(), max_s = nvn::nvn2::max_samplers();
+    if (tcache.empty()) tcache.assign(max_t, {}), scache.assign(max_s, VK_NULL_HANDLE);
+    static uint64_t total_tex = 0, total_smp = 0, calls = 0, misses = 0;
+    calls++;
+    // target -> (binding del set 2, Shader::TextureType para sampled_view); -1: sin descriptor (multimuestra, búfer)
+    auto kind_of = [](int target, int* tt) {
+        switch (target) {
+            case kTarget1D: *tt = 0; return 0;
+            case kTarget2D: case kTargetRectangle: *tt = 2; return 1;
+            case kTarget3D: *tt = 4; return 2;
+            case kTargetCube: *tt = 5; return 3;
+            case kTarget1DArray: *tt = 1; return 4;
+            case kTarget2DArray: *tt = 3; return 5;
+            case kTargetCubeArray: *tt = 6; return 6;
+            default: return -1;
+        }
+    };
+    uint32_t seen_banks = 0;
+    for (int s = 0; s < kStages; s++) {
+        if (!stages[s] || !stages[s]->shader.nvn2) continue;
+        for (const Resource& r : stages[s]->shader.resources) {
+            if (r.kind != Resource::UniformBuffer) continue;
+            const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
+            if (index < 0 || index >= kMaxUniforms) continue;
+            const BufferRange u = st_.bindings[s].uniforms[index];
+            if (!u.address || !u.size) continue;
+            uint32_t words[2048];
+            const size_t n = std::min<uint64_t>(u.size, sizeof words) / 4;
+            if (!n || !safe_read(words, reinterpret_cast<const void*>(u.address), n * 4)) continue;
+            seen_banks |= 1u << index;
+            for (size_t k = 0; k < n; k++) {
+                const uint32_t w = words[k];
+                if (!w || w == 0xFFFFFFFFu) continue;
+                const uint32_t id = w & 0xFFFFF, sid = w >> 20;
+                if (id >= max_t || id >= st_.texture_pool->textures.size()) continue;
+                const TexturePoolEntry& e = st_.texture_pool->textures[id];
+                Texture* t = e.texture;
+                if (!t) continue;
+                TextureViewDesc v = e.view;
+                alias_to_target(t, v);
+                int tt = 0;
+                const int kind = t ? kind_of(t->desc.target, &tt) : -1;
+                if (kind < 0) continue;
+                prepare_sampled(*t);
+                VkImageView iv = sampled_view(t, v, static_cast<uint32_t>(tt));
+                if (iv && tcache[id][kind] != iv) {
+                    nvn::nvn2::update_texture(id, kind, iv);
+                    tcache[id][kind] = iv;
+                    total_tex++;
+                }
+                if (sid < max_s && st_.sampler_pool && sid < st_.sampler_pool->samplers.size()) {
+                    VkSampler sm = sampler(st_.sampler_pool->samplers[sid]);
+                    if (sm && scache[sid] != sm) {
+                        nvn::nvn2::update_sampler(sid, sm);
+                        scache[sid] = sm;
+                        total_smp++;
+                    }
+                }
+            }
+        }
+    }
+    if (!seen_banks) misses++;
+    static int logged = 0;
+    if (nvn::first_times(logged, 12) || calls % 2000 == 0)
+        NVN_LOG("nvn2: set 2: %llu descriptores de textura y %llu de sampler escritos en %llu draws (%llu sin UBO)\n",
+                static_cast<unsigned long long>(total_tex), static_cast<unsigned long long>(total_smp),
+                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(misses));
+}
+
+"""
+def ex_sync(s):
+    if "Executor::nvn2_sync" in s: return s
+    a1 = "    VkDescriptorSet bindless_set(const ProgramStage* const* stages, VkDescriptorSetLayout known = VK_NULL_HANDLE);\n"
+    a2 = "void Executor::drop_bindless(uint64_t address, uint64_t size) {\n"
+    a3 = "    if (wants_bindless && !bindless) {\n        skipped_draws_++;\n        return;\n    }\n    prof_split(1, prof_s);\n"
+    a4 = '    if (cs->shader.has_bindless_set && !bindless) return skipped("sin set bindless");\n'
+    for a in (a1, a2, a3, a4):
+        if s.count(a) != 1: return None
+    s = s.replace(a1, a1 + NVN2_SYNC_DECL, 1)
+    s = s.replace(a2, NVN2_SYNC_DEF + a2, 1)
+    s = s.replace(a3, a3.replace("    prof_split(1, prof_s);\n", "    nvn2_sync(st_.stages);\n    prof_split(1, prof_s);\n"), 1)
+    s = s.replace(a4, a4 + "    nvn2_sync(stages);\n", 1)
+    if "#include <array>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <array>\n", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", ex_sync, "executor.cpp: nvn2_sync (set 2 desde handles de UBO)")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
