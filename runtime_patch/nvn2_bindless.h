@@ -14,7 +14,10 @@ namespace nvn::nvn2 {
 
 // vk.cpp: el dispositivo trae runtimeDescriptorArray, partiallyBound y updateAfterBind (sampled y storage image).
 extern bool g_features;
-extern bool g_bda;  // bufferDeviceAddress activo (SPIR-V con PhysicalStorageBuffer64)
+extern bool g_bda;
+// DIAGNÓSTICO: primer frame de una ventana de 2 frames con traza completa (0: ninguna). Lo fija el contador de progreso al cambiar el nº de draws.
+inline uint64_t g_trace_from = 0;
+#define P3R_TRACE_FRAME(f) ((((f) >= 300) && ((f) < 302)) || (::nvn::nvn2::g_trace_from && (f) >= ::nvn::nvn2::g_trace_from && (f) < ::nvn::nvn2::g_trace_from + 2))  // bufferDeviceAddress activo (SPIR-V con PhysicalStorageBuffer64)
 
 bool ensure_init();  // crea layouts, pool y sets la primera vez; false si no se puede
 VkDescriptorSetLayout empty_layout();  // el set 1 cuando el shader no usa el bindless de Eden

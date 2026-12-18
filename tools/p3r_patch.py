@@ -779,7 +779,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
     calls++;
     static int traced = 0;  // DIAGNÓSTICO: detalle completo de los 8 primeros draws NVN2, solo las escrituras hasta el 40
     const bool full = traced < 8, brief = traced < 40;
-    const bool det = frame_ >= 300 && frame_ < 302;  // el resumen de esos dos frames: cada textura con su contenido
+    const bool det = P3R_TRACE_FRAME(frame_);  // el resumen de esos dos frames: cada textura con su contenido
     if (brief) traced++;
     // target -> (binding del set 2, Shader::TextureType para sampled_view); -1: sin descriptor (multimuestra, búfer)
     auto kind_of = [](int target, int* tt) {
@@ -1009,7 +1009,7 @@ def draw_trace(s):
     if s.count(a1) != 1 or s.count(a2) != 1: return None
     g1 = r"""void Executor::draw(const cmd::Draw& in) {
     static int p3r_n = 0;
-    const bool p3r_on = nvn::nvn2::g_features && frame_ >= 300 && frame_ < 302 && p3r_n < 800;
+    const bool p3r_on = nvn::nvn2::g_features && P3R_TRACE_FRAME(frame_) && p3r_n < 2500;
     const uint64_t p3r_sk0 = skipped_draws_;
     struct P3rGuard {
         std::function<void()> f;
@@ -1032,10 +1032,10 @@ def draw_trace(s):
     }, p3r_on};
 """
     g2 = r"""void Executor::dispatch(const cmd::Dispatch& v) {
-    if (nvn::nvn2::g_features && frame_ >= 300 && frame_ < 302) {
+    if (nvn::nvn2::g_features && P3R_TRACE_FRAME(frame_)) {
         static int n = 0;
         const ProgramStage* cs0 = st_.stages[static_cast<int>(Stage::Compute)];
-        if (n++ < 300) NVN_LOG("traza P3R frame %llu dispatch %d: compute %016llx\n", static_cast<unsigned long long>(frame_), n,
+        if (n++ < 900) NVN_LOG("traza P3R frame %llu dispatch %d: compute %016llx\n", static_cast<unsigned long long>(frame_), n,
                                static_cast<unsigned long long>(cs0 ? cs0->print : 0));
     }
 """
@@ -1058,6 +1058,13 @@ def progress_log(s):
                 NVN_LOG("progreso P3R frame %llu: %d draws, %zu pixel shaders distintos, %d draws a 0x25, mayor RT %ux%u\n",
                         static_cast<unsigned long long>(pg_frame), pg_draws, pg_px.size(), pg_scr, pg_maxw, pg_maxh);
             if (pg_frame % 120 == 0 && pg_frame > 0) fflush(stdout);  // stdout va por bloques de 64 KB: sin esto el log se queda en el búfer
+            { static int pg_last = -1, pg_trig = 0;
+              if (pg_frame >= 100 && pg_last >= 0 && pg_draws != pg_last && pg_trig < 3 && frame_ >= nvn::nvn2::g_trace_from + 2) {
+                  pg_trig++; nvn::nvn2::g_trace_from = frame_;
+                  NVN_LOG("progreso P3R: cambia el nº de draws (%d -> %d) en el frame %llu; traza completa de ese frame y el siguiente\n", pg_last, pg_draws, static_cast<unsigned long long>(frame_));
+                  fflush(stdout);
+              }
+              pg_last = pg_draws; }
             pg_frame = frame_; pg_draws = 0; pg_scr = 0; pg_maxw = pg_maxh = 0; pg_px.clear();
         }
         pg_draws++;
