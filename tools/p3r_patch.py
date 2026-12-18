@@ -779,6 +779,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
     calls++;
     static int traced = 0;  // DIAGNÓSTICO: detalle completo de los 8 primeros draws NVN2, solo las escrituras hasta el 40
     const bool full = traced < 8, brief = traced < 40;
+    const bool det = frame_ >= 300 && frame_ < 302;  // el resumen de esos dos frames: cada textura con su contenido
     if (brief) traced++;
     // target -> (binding del set 2, Shader::TextureType para sampled_view); -1: sin descriptor (multimuestra, búfer)
     auto kind_of = [](int target, int* tt) {
@@ -806,7 +807,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
             const size_t n = std::min<uint64_t>(u.size, sizeof words) / 4;
             if (!n || !safe_read(words, reinterpret_cast<const void*>(u.address), n * 4)) continue;
             seen_banks |= 1u << index;
-            if (brief)
+            if (brief || det)
                 NVN_LOG("nvn2 draw %llu: %s shader %016llx lee c%u (ubo%d, %llu bytes enlazados, %zu palabras vistas)\n",
                         static_cast<unsigned long long>(calls), nvnshader::stage_name(static_cast<Stage>(s)),
                         static_cast<unsigned long long>(stages[s]->print), r.cbuf_index, index,
@@ -854,10 +855,16 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
                         smp_wrote = true;
                     }
                 }
-                if (say || (brief && (wrote || smp_wrote)))
-                    NVN_LOG("  c%u+0x%zx handle %08x -> tex %u (%dx%d fmt 0x%x target %d, binding %d) vista %p%s%s | samp %u %p%s%s\n",
+                uint32_t nz = 0;  // bytes distintos de cero en los primeros 256 de su memoria (subida desde el juego)
+                if (det && t->storage) {
+                    uint8_t b[256];
+                    if (safe_read(b, t->storage, sizeof b))
+                        for (uint8_t x : b) nz += x != 0;
+                }
+                if (say || (brief && (wrote || smp_wrote)) || det)
+                    NVN_LOG("  c%u+0x%zx handle %08x -> tex %u (%dx%d fmt 0x%x target %d, binding %d, gpu_written %d, bytes no nulos %u/256) vista %p%s%s | samp %u %p%s%s\n",
                             r.cbuf_index, k * 4, w, id, t->desc.width, t->desc.height, t->desc.format, t->desc.target, kind,
-                            reinterpret_cast<void*>(iv), is_dummy ? " DUMMY" : "", wrote ? " (escrita)" : " (ya estaba)", sid,
+                            static_cast<int>(t->gpu_written), nz, reinterpret_cast<void*>(iv), is_dummy ? " DUMMY" : "", wrote ? " (escrita)" : " (ya estaba)", sid,
                             reinterpret_cast<void*>(sm), smp_default ? " (sin entrada: sampler por defecto)" : "",
                             smp_wrote ? " (escrito)" : " (ya estaba)");
                 if (say) shown++;
