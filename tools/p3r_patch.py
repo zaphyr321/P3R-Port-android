@@ -1044,5 +1044,36 @@ def draw_trace(s):
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", draw_trace, "executor.cpp: traza de dos frames (P3R)")
 
+# 26) DIAGNÓSTICO P3R: progreso del juego en el tiempo. Cada 120 frames resume el frame anterior (draws, pixel shaders distintos,
+# draws a la pantalla, mayor render target) y avisa cuando aparece el primer frame con muchos draws (la escena 3D / el menú).
+def progress_log(s):
+    if "progreso P3R" in s: return s
+    a = "    static int p3r_n = 0;\n"
+    if s.count(a) != 1: return None
+    g = a + r"""    if (nvn::nvn2::g_features) {
+        static uint64_t pg_frame = 0; static int pg_draws = 0, pg_scr = 0; static unsigned pg_maxw = 0, pg_maxh = 0;
+        static std::set<uint64_t> pg_px; static bool pg_big = false;
+        if (frame_ != pg_frame) {
+            if (pg_frame % 120 == 0 && pg_frame > 0)
+                NVN_LOG("progreso P3R frame %llu: %d draws, %zu pixel shaders distintos, %d draws a 0x25, mayor RT %ux%u\n",
+                        static_cast<unsigned long long>(pg_frame), pg_draws, pg_px.size(), pg_scr, pg_maxw, pg_maxh);
+            pg_frame = frame_; pg_draws = 0; pg_scr = 0; pg_maxw = pg_maxh = 0; pg_px.clear();
+        }
+        pg_draws++;
+        const ProgramStage* ps = st_.stages[static_cast<int>(Stage::Fragment)];
+        if (ps) pg_px.insert(ps->print);
+        const Texture* pc = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+        if (pc) {
+            if (pc->desc.format == 0x25) pg_scr++;
+            if (pc->desc.width * pc->desc.height > pg_maxw * pg_maxh) { pg_maxw = pc->desc.width; pg_maxh = pc->desc.height; }
+        }
+        if (pg_draws > 120 && !pg_big) { pg_big = true; NVN_LOG("progreso P3R: primer frame con más de 120 draws = %llu\n", static_cast<unsigned long long>(frame_)); }
+    }
+"""
+    s = s.replace(a, g, 1)
+    if "#include <set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <set>\n", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", progress_log, "executor.cpp: progreso del juego (P3R)")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
