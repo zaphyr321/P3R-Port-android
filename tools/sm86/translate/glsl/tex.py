@@ -157,9 +157,9 @@ class TexOps:
                 spots = [a + k for k in range(len(seq))]
             regs = dict(zip(seq, spots, strict=True))
         else:
-            if reg_h is not None:
-                raise Unsupported(f"{i.op} bindless without .SCR")
-            regs = {n: a + k for k, n in enumerate(g0)} | {n: b + k for k, n in enumerate(g1)}
+            # non-SCR bindless: Rb is the handle, group 1 (lod, off, ref) follows it at Rb+1+k
+            g1_base = b + 1 if reg_h is not None else b
+            regs = {n: a + k for k, n in enumerate(g0)} | {n: g1_base + k for k, n in enumerate(g1)}
         for r in regs.values():
             if r != RZ:
                 self.regs.add(r)
@@ -269,9 +269,8 @@ class TexOps:
                 spots = [a + k for k in range(len(seq))]
             regs = dict(zip(seq, spots, strict=True))
         else:
-            if reg_h is not None:
-                raise Unsupported("TLD bindless without .SCR")
-            regs = {n: a + k for k, n in enumerate(g0)} | {n: b + k for k, n in enumerate(g1)}
+            g1_base = b + 1 if reg_h is not None else b
+            regs = {n: a + k for k, n in enumerate(g0)} | {n: g1_base + k for k, n in enumerate(g1)}
         self.regs.update(r for r in regs.values() if r != RZ)
         ints = [f"int({reg(regs[f'c{k}'])})" for k in range(ncoord)] + (
             [f"int({reg(regs['idx'])})"] if is_array else []

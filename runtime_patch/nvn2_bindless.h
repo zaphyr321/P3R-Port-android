@@ -14,6 +14,7 @@ namespace nvn::nvn2 {
 
 // vk.cpp: el dispositivo trae runtimeDescriptorArray, partiallyBound y updateAfterBind (sampled y storage image).
 extern bool g_features;
+extern bool g_bda;  // bufferDeviceAddress activo (SPIR-V con PhysicalStorageBuffer64)
 
 bool ensure_init();  // crea layouts, pool y sets la primera vez; false si no se puede
 VkDescriptorSetLayout empty_layout();  // el set 1 cuando el shader no usa el bindless de Eden

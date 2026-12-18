@@ -297,6 +297,15 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     t.stage = st->s == "vs" ? nvnshader::Stage::Vertex : st->s == "ps" ? nvnshader::Stage::Fragment : nvnshader::Stage::Compute;
     t.spirv.resize(spv.size() / 4);
     memcpy(t.spirv.data(), spv.data(), spv.size());
+    if (!nvn::nvn2::g_bda) {  // OpCapability PhysicalStorageBufferAddresses (5347) sin la función activa: rechazar
+        for (size_t w = 5; w + 1 < t.spirv.size();) {
+            uint32_t op = t.spirv[w] & 0xFFFF, len = t.spirv[w] >> 16;
+            if (len == 0) break;
+            if (op == 17 && t.spirv[w + 1] == 5347) { if (err) *err = "requiere bufferDeviceAddress"; return false; }
+            if (op != 17 && op != 10 && op != 11) break;  // las capacidades van primero
+            w += len;
+        }
+    }
     t.nvn2 = true;
     t.nvn2_bindless = refl->num("nvn2_bindless") != 0;
     if (const Val* cb = refl->get("cbufs"))

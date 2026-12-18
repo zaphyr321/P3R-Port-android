@@ -141,6 +141,8 @@ class MemOps:
         try:
             slot, rel = self.global_addr(i)
         except Unsupported:
+            if i.has("Ra_URb") or i.has("Ra_URc"):
+                return self.global_ptr(i)  # uniform 64-bit base that is no traced storage buffer
             if not ("sImmOffset" in i.cls or "RaNonRZ" in i.cls) or i.v("Ra") == RZ:
                 raise
             return self.global_search(i)
@@ -210,6 +212,35 @@ class MemOps:
             raise Unsupported(f"{i.cls}: base not a traced storage buffer")
         self.ssbos.add(slot)
         return slot, rel
+
+    def global_ptr(self, i: Insn) -> str:
+        """LDG/STG with a 64-bit uniform base (UR pair) the tracking did not match with a storage buffer: the address
+        is uvec2(urN, urN+1) + Ra (32-bit, class Ra32) + offset, read or written through GL_EXT_buffer_reference."""
+        words = {"32": 1, "64": 2, "128": 4}.get(i.sym("sz"))
+        if words is None:
+            raise Unsupported(f"{i.op}.{i.sym('sz')}: base not a traced storage buffer")
+        base = next(i.v(k) for k in ("Ra_URb", "Ra_URc") if i.has(k))
+        if base == URZ:
+            raise Unsupported(f"{i.op}: null uniform base")
+        self.uregs.update((base, base + 1))
+        self.uses_raw_ptr = True
+        off = i.sv("Ra_offset") & 0xFFFFFFFF
+        ra = i.v("Ra") if i.has("Ra") else RZ
+        extra = f"{self.src_u(i, 'a')}" if i.cls.endswith("Ra32") and ra != RZ else "0u"
+        lo = f"uint pc, pl = uaddCarry(ur{base}, {extra}, pc), pc2, pl2 = uaddCarry(pl, {off:#x}u, pc2), ph = ur{base + 1} + pc + pc2;"
+        ptr = "U32Ptr(uvec2(pl2, ph))"
+        if i.op == "LDG":
+            n = i.v("Rd")
+            if n == RZ:
+                return ""
+            self.regs.update(range(n, n + words))
+            ld = " ".join(f"r{n + k} = {ptr}.d[{k}];" for k in range(words) if n + k != RZ)
+            return f"{{ {lo} {ld} }}"
+        n = i.v("Rb")
+        if n != RZ:
+            self.regs.update(range(n, n + words))
+        st = " ".join(f"{ptr}.d[{k}] = {reg(n + k if n != RZ else RZ)};" for k in range(words))
+        return f"{{ {lo} {st} }}"
 
     def global_search(self, i: Insn) -> str:
         """LDG/STG of 32, 64 or 128 bits whose register base the linear tracking lost (a BRX or another path rewrote
@@ -398,6 +429,20 @@ class MemOps:
                     self.regs.add(n + k)
                 out.append(f"{w} = {reg(n + k if n != RZ else RZ)};")
         return multi_load(out) if i.op == "LDS" else " ".join(out)
+
+    def atoms(self, i: Insn) -> str:
+        """ATOMS on shared memory: byte address Ra [+ URb] + offset, a 32-bit word atomic (ADD/MIN/MAX/AND/OR/XOR/EXCH;
+        a plain 32 is unsigned). Rd keeps the old value; RZ throws it away."""
+        op, sz = i.sym("op"), i.sym("sz")
+        if op not in self.ATOM or sz not in ("32", "U32", "S32") or (sz == "S32" and op in ("MIN", "MAX")):
+            raise Unsupported(f"ATOMS.{op}.{sz}")
+        self.uses_shared = True
+        addr = f"({self.src_u(i, 'a')} + {i.sv('Ra_offset') & 0xFFFFFFFF:#x}u"
+        if i.has("Ra_URb"):
+            addr += f" + {self.ureg(i.v('Ra_URb'))}"
+        addr += ")"
+        e = f"{self.ATOM[op]}(SMEM({addr} >> 2), {self.src_u(i, 'b')})"
+        return self.dst(i, e) if i.v("Rd") != RZ else f"{e};"
 
     def local_mem(self, i: Insn) -> str:
         """LDL/STL: thread-private memory (register spills, indexed arrays) as a uint array of the size the SPH gives

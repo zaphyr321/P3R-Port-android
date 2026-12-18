@@ -11,6 +11,7 @@
 namespace nvn::nvn2 {
 
 bool g_features = false;
+bool g_bda = false;
 
 namespace {
 std::mutex g_mutex;

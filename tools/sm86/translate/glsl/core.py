@@ -239,6 +239,8 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return self.s2r(i)
         if op in ("LDS", "STS"):
             return self.shared_mem(i)
+        if op == "ATOMS":
+            return self.atoms(i)
         if op in ("LDL", "STL"):
             return self.local_mem(i)
         if op == "BAR":
