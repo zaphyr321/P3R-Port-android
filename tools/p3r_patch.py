@@ -641,10 +641,11 @@ def vk_feat(s):
                 nvn::nvn2::g_features = true;
             }
             NVN_LOG("nvn2: bindless de P3R %s\\n", nvn::nvn2::g_features ? "sí" : "no");
+            nvn::spvpack::init();  // lee los zips ya al crear el dispositivo (deja constancia en el log)
 """
     s = s.replace(a, b, 1)
     if "nvn2_bindless.h" not in s:
-        s = s.replace('#include "nnsdk/nvn/vk.h"', '#include "nnsdk/nvn/vk.h"\n#include "nnsdk/nvn/nvn2_bindless.h"', 1)
+        s = s.replace('#include "nnsdk/nvn/vk.h"', '#include "nnsdk/nvn/vk.h"\n#include "nnsdk/nvn/nvn2_bindless.h"\n#include "nnsdk/nvn/spv_pack.h"', 1)
     return s
 edit("runtime/src/nnsdk/nvn/vk.cpp", vk_feat, "vk.cpp: features bindless P3R")
 
