@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/nvn2_bindless.h"
 #include "nvn_shader.h"
 
 namespace nvn::spvpack {
@@ -301,7 +302,7 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
         for (size_t w = 5; w + 1 < t.spirv.size();) {
             uint32_t op = t.spirv[w] & 0xFFFF, len = t.spirv[w] >> 16;
             if (len == 0) break;
-            if (op == 17 && t.spirv[w + 1] == 5347) { if (err) *err = "requiere bufferDeviceAddress"; return false; }
+            if (op == 17 && t.spirv[w + 1] == 5347) { if (error) *error = "requiere bufferDeviceAddress"; return false; }
             if (op != 17 && op != 10 && op != 11) break;  // las capacidades van primero
             w += len;
         }
