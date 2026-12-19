@@ -1224,3 +1224,16 @@ edit("runtime/src/nnsdk/nvn/executor.cpp", atlas_collect, "executor.cpp: volcado
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+# 29) Prueba de pintura: <datos>/pintar_ventana pinta de magenta la imagen del swapchain tras el blit (separa presentación de dibujo).
+def paint_test(s):
+    if "pintar_ventana" in s: return s
+    a = "    if (t && (NVN_FLAG(\"captura_destello\") || nvn::nvn2::g_features)"
+    if s.count(a) != 1: return None
+    b = ('    if (NVN_FLAG("pintar_ventana")) {\n'
+         '        VkClearColorValue pc{}; pc.float32[0] = 1.f; pc.float32[2] = 1.f; pc.float32[3] = 1.f;\n'
+         '        VkImageSubresourceRange pr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};\n'
+         '        vkCmdClearColorImage(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &pc, 1, &pr);\n'
+         '    }\n')
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/window.cpp", paint_test, "window.cpp: prueba pintar_ventana (P3R)")
