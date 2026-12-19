@@ -77,13 +77,11 @@ STUB(45, vkCreateCommandPool)
 STUB(46, vkCreateComputePipelines)
 STUB(47, vkCreateDescriptorPool)
 STUB(48, vkCreateDescriptorSetLayout)
-STUB(49, vkCreateDevice)
 STUB(50, vkCreateFence)
 STUB(51, vkCreateFramebuffer)
 STUB(52, vkCreateGraphicsPipelines)
 STUB(53, vkCreateImage)
 STUB(54, vkCreateImageView)
-STUB(55, vkCreateInstance)
 STUB(56, vkCreatePipelineCache)
 STUB(57, vkCreatePipelineLayout)
 STUB(58, vkCreateQueryPool)
@@ -391,6 +389,39 @@ static void miss_110(void) { LOGI("falta en el driver: %s", k_names[110]); vlog(
 static void miss_111(void) { LOGI("falta en el driver: %s", k_names[111]); vlog("falta en el driver: %s", k_names[111]); fprintf(stdout, "[vkshim] falta en el driver: %s | %s\n", k_names[111], g_status); fprintf(stderr, "[vkshim] falta en el driver: %s | %s\n", k_names[111], g_status); fflush(stdout); fflush(stderr); abort(); }
 static void (*const k_miss[N_SYMS])(void) = {miss_0,miss_1,miss_2,miss_3,miss_4,miss_5,miss_6,miss_7,miss_8,miss_9,miss_10,miss_11,miss_12,miss_13,miss_14,miss_15,miss_16,miss_17,miss_18,miss_19,miss_20,miss_21,miss_22,miss_23,miss_24,miss_25,miss_26,miss_27,miss_28,miss_29,miss_30,miss_31,miss_32,miss_33,miss_34,miss_35,miss_36,miss_37,miss_38,miss_39,miss_40,miss_41,miss_42,miss_43,miss_44,miss_45,miss_46,miss_47,miss_48,miss_49,miss_50,miss_51,miss_52,miss_53,miss_54,miss_55,miss_56,miss_57,miss_58,miss_59,miss_60,miss_61,miss_62,miss_63,miss_64,miss_65,miss_66,miss_67,miss_68,miss_69,miss_70,miss_71,miss_72,miss_73,miss_74,miss_75,miss_76,miss_77,miss_78,miss_79,miss_80,miss_81,miss_82,miss_83,miss_84,miss_85,miss_86,miss_87,miss_88,miss_89,miss_90,miss_91,miss_92,miss_93,miss_94,miss_95,miss_96,miss_97,miss_98,miss_99,miss_100,miss_101,miss_102,miss_103,miss_104,miss_105,miss_106,miss_107,miss_108,miss_109,miss_110,miss_111};
 
+
+// vkCreateInstance / vkCreateDevice no son stubs: tras crearlos se resuelven el resto de funciones con el instance /
+// device reales (un ICD no entrega las de instancia ni de dispositivo con instance == NULL).
+typedef void *(*gipa_t)(void *, const char *);
+static gipa_t g_icd_gipa;
+static void *g_instance;
+
+static void resolve_with(void *obj, int device) {
+    gipa_t get = g_icd_gipa;
+    if (!get) return;
+    gipa_t gdpa = device ? (gipa_t)get(g_instance, "vkGetDeviceProcAddr") : NULL;
+    int n = 0;
+    for (int i = 0; i < N_SYMS; i++) {
+        void *p = NULL;
+        if (device && gdpa) p = gdpa(obj, k_names[i]);
+        if (!p && !device && g_tbl[i] == (void *)k_miss[i]) p = get(obj, k_names[i]);
+        if (p && p != g_tbl[i]) { g_tbl[i] = p; n++; }
+    }
+    vlog("%s: %d funciones resueltas con el objeto real", device ? "vkCreateDevice" : "vkCreateInstance", n);
+}
+
+__attribute__((visibility("default"))) int vkCreateInstance(const void *ci, const void *alloc, void **inst) {
+    int r = ((int (*)(const void *, const void *, void **))g_tbl[55])(ci, alloc, inst);
+    if (r == 0 && inst && *inst) { g_instance = *inst; resolve_with(*inst, 0); }
+    return r;
+}
+
+__attribute__((visibility("default"))) int vkCreateDevice(void *gpu, const void *ci, const void *alloc, void **dev) {
+    int r = ((int (*)(void *, const void *, const void *, void **))g_tbl[49])(gpu, ci, alloc, dev);
+    if (r == 0 && dev && *dev) resolve_with(*dev, 1);
+    return r;
+}
+
 static int exists(const char *p) { return access(p, F_OK) == 0; }
 
 static long fsize(const char *p) {
@@ -547,6 +578,7 @@ __attribute__((constructor)) static void vkshim_init(void) {
     LOGI("%s", g_status);
     typedef void *(*icd_gipa_t)(void *, const char *);
     icd_gipa_t icd = h ? (icd_gipa_t)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+    g_icd_gipa = (gipa_t)icd;
     int faltan = 0;
     for (int i = 0; i < N_SYMS; i++) {
         void *p = h ? dlsym(h, k_names[i]) : NULL;
