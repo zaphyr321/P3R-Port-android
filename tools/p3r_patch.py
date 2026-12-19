@@ -1183,5 +1183,44 @@ void collect_live_samplers(std::unordered_set<const void*>& out) {
 """
 edit("runtime/src/nnsdk/nvn/texture.cpp", live_def, "texture.cpp: samplers vivos (P3R)")
 
+# 28) DIAGNÓSTICO P3R: los volcados van a <datos>/volcados (junto a los shaders, donde el juego ya escribe) y no a una ruta fija;
+# con el frame de la UI se vuelca también el atlas de letras (R8 >= 1024) que leen sus draws.
+def dump_dirs(s):
+    if "nvn_dump_dir" in s: return s
+    n = s.count('std::string dir = "/storage/emulated/0/NieR-volcados";')
+    if n < 1: return None
+    s = s.replace('std::string dir = "/storage/emulated/0/NieR-volcados";', 'std::string dir = nvn_dump_dir();')
+    a = "using nvnshader::Stage;\n"
+    if s.count(a) != 1: return None
+    s = s.replace(a, a + """
+// DEPURACIÓN P3R: carpeta de los volcados (<datos>/volcados) y atlas de letras vistos por los draws de la traza.
+std::string nvn_dump_dir() {
+    const char* data = getenv("NIER_DATA");
+    std::string d = std::string(data && *data ? data : "/storage/emulated/0") + "/volcados";
+    mkdir(d.c_str(), 0775);
+    return d;
+}
+std::vector<Texture*> g_p3r_atlas;
+""", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", dump_dirs, "executor.cpp: carpeta de volcados en <datos>/volcados (P3R)")
+def atlas_collect(s):
+    if "g_p3r_atlas.push_back" in s: return s
+    a = "\n                prepare_sampled(*t);\n"
+    if s.count(a) != 1: return None
+    s = s.replace(a, "\n                if (det && t->desc.format == 0x1 && t->desc.width >= 1024 && g_p3r_atlas.size() < 4 &&\n                    std::find(g_p3r_atlas.begin(), g_p3r_atlas.end(), t) == g_p3r_atlas.end()) g_p3r_atlas.push_back(t);\n" + a, 1)
+    b = '        for (size_t k = 0; k < frame_targets_.size() && k < 32 && (full_trace_ || !(light && *light)); k++)\n            dump(*frame_targets_[k], "f" + f + "_rt" + std::to_string(k));\n'
+    if s.count(b) != 1: return None
+    s = s.replace(b, b + """        for (size_t k = 0; k < g_p3r_atlas.size(); k++) {  // atlas de letras de la UI (P3R): si el volcado es negro, el alpha sale 0
+            Texture* at = g_p3r_atlas[k];
+            if (!g_textures.find_if([&](const void*, Texture& x) { return &x == at; })) continue;
+            dump(*at, "p3r_atlas" + std::to_string(k) + "_" + std::to_string(at->desc.width) + "x" + std::to_string(at->desc.height));
+        }
+        g_p3r_atlas.clear();
+        NVN_LOG("volcado P3R: render targets y atlas del frame %llu en %s\\n", static_cast<unsigned long long>(frame_), nvn_dump_dir().c_str());
+""", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", atlas_collect, "executor.cpp: volcado del atlas de letras (P3R)")
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
