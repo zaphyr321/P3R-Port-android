@@ -1272,3 +1272,27 @@ def vk_names(s):
          '        case VK_NOT_READY: return "VK_NOT_READY (1)";\n')
     return s.replace(a, b + '        default: { static thread_local char buf[40]; snprintf(buf, sizeof buf, "VkResult %d", static_cast<int>(r)); return buf; }', 1)
 edit("runtime/src/nnsdk/nvn/vk.cpp", vk_names, "vk.cpp: nombres de VkResult")
+
+# 32) pintar_clear: <datos>/pintar_clear borra de blanco el adjunto de color 0 al abrir cada pase (¿el target llega a la pantalla?)
+def paint_clear(s):
+    if "pintar_clear" in s: return s
+    a = "    prof_render_passes_++;\n    in_render_pass_ = true;\n    rp_ = rp;\n"
+    if s.count(a) != 1: return None
+    b = ('    {\n'
+         '        static int pc_on = -1;\n'
+         '        if (pc_on < 0) {\n'
+         '            const char* pd = getenv("NIER_DATA");\n'
+         '            std::string pp = std::string(pd ? pd : "") + "/pintar_clear";\n'
+         '            FILE* pf = pd ? fopen(pp.c_str(), "rb") : nullptr;\n'
+         '            pc_on = pf ? 1 : 0;\n'
+         '            if (pf) fclose(pf);\n'
+         '        }\n'
+         '        if (pc_on == 1 && rt.count > 0) {\n'
+         '            VkClearAttachment pa{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};\n'
+         '            pa.clearValue.color.float32[0] = pa.clearValue.color.float32[1] = pa.clearValue.color.float32[2] = pa.clearValue.color.float32[3] = 1.f;\n'
+         '            VkClearRect pr{full, 0, fb_layers_};\n'
+         '            vkCmdClearAttachments(cmd_, 1, &pa, 1, &pr);\n'
+         '        }\n'
+         '    }\n')
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", paint_clear, "executor.cpp: prueba pintar_clear")
