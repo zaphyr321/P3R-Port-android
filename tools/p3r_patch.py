@@ -1273,7 +1273,7 @@ def vk_names(s):
     return s.replace(a, b + '        default: { static thread_local char buf[40]; snprintf(buf, sizeof buf, "VkResult %d", static_cast<int>(r)); return buf; }', 1)
 edit("runtime/src/nnsdk/nvn/vk.cpp", vk_names, "vk.cpp: nombres de VkResult")
 
-# 32) pintar_clear: <datos>/pintar_clear borra de blanco el adjunto de color 0 al abrir cada pase (¿el target llega a la pantalla?)
+# 32) pintar_clear: <datos>/pintar_clear borra de rojo el adjunto de color 0 al abrir cada pase (¿el target llega a la pantalla?)
 def paint_clear(s):
     if "pintar_clear" in s: return s
     a = "    prof_render_passes_++;\n    in_render_pass_ = true;\n    rp_ = rp;\n"
@@ -1289,7 +1289,7 @@ def paint_clear(s):
          '        }\n'
          '        if (pc_on == 1 && rt.count > 0) {\n'
          '            VkClearAttachment pa{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};\n'
-         '            pa.clearValue.color.float32[0] = pa.clearValue.color.float32[1] = pa.clearValue.color.float32[2] = pa.clearValue.color.float32[3] = 1.f;\n'
+         '            pa.clearValue.color.float32[0] = 1.f; pa.clearValue.color.float32[1] = 0.f; pa.clearValue.color.float32[2] = 0.f; pa.clearValue.color.float32[3] = 1.f;\n'
          '            VkClearRect pr{full, 0, fb_layers_};\n'
          '            vkCmdClearAttachments(cmd_, 1, &pa, 1, &pr);\n'
          '        }\n'
