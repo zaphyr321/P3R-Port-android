@@ -980,21 +980,28 @@ def probe_stats(s):
     a2 = "        yellow += r >= t.r && g >= t.g && b <= t.b && r - b >= t.rb;\n    }\n"
     a3 = '    if (t && NVN_FLAG("captura_destello")) record_probe(probe, slot.cmd, *t, w.crop);'
     if s.count(a1) != 1 or s.count(a2) != 1 or s.count(a3) != 1: return None
-    s = s.replace(a1, "    int yellow = 0, lit = 0;\n    float sum_r = 0, sum_g = 0, sum_b = 0, peak = 0;\n    for (int k = 0; k < kProbeW * kProbeH; k++) {\n", 1)
+    s = s.replace(a1, "    int yellow = 0, lit = 0, lx0 = 1 << 30, lx1 = -1, ly0 = 1 << 30, ly1 = -1;\n    float sum_r = 0, sum_g = 0, sum_b = 0, peak = 0;\n    for (int k = 0; k < kProbeW * kProbeH; k++) {\n", 1)
     s = s.replace(a2, """        yellow += r >= t.r && g >= t.g && b <= t.b && r - b >= t.rb;
         sum_r += r, sum_g += g, sum_b += b;
         peak = std::max(peak, std::max(r, std::max(g, b)));
-        lit += (r + g + b) > 6.0f;
+        if ((r + g + b) > 6.0f) { lit++; lx0 = std::min(lx0, k % kProbeW); lx1 = std::max(lx1, k % kProbeW); ly0 = std::min(ly0, k / kProbeW); ly1 = std::max(ly1, k / kProbeW); }
     }
     {  // sonda P3R
         static int calls = 0;
-        if (calls++ % 120 == 0)
-            NVN_LOG("sonda P3R (present %d): medio R%.1f G%.1f B%.1f, máximo %.0f, %d de %d muestras con luz (formato %d)\\n", calls,
-                    sum_r / (kProbeW * kProbeH), sum_g / (kProbeW * kProbeH), sum_b / (kProbeW * kProbeH), peak, lit,
-                    kProbeW * kProbeH, static_cast<int>(p.format));
+        if (calls++ % 12 == 0)
+            NVN_LOG("sonda P3R (present ~%d, rejilla %dx%d): medio R%.1f G%.1f B%.1f, máximo %.0f, %d de %d muestras con luz, luz en x %d..%d y %d..%d (formato %d)\\n", calls * 10,
+                    kProbeW, kProbeH, sum_r / (kProbeW * kProbeH), sum_g / (kProbeW * kProbeH), sum_b / (kProbeW * kProbeH), peak, lit,
+                    kProbeW * kProbeH, lx0, lx1, ly0, ly1, static_cast<int>(p.format));
+        if (calls % 12 == 1) fflush(stdout);
     }
 """, 1)
-    s = s.replace(a3, '    if (t && (NVN_FLAG("captura_destello") || nvn::nvn2::g_features)) record_probe(probe, slot.cmd, *t, w.crop);', 1)
+    s = s.replace(a3, '    if (t && (NVN_FLAG("captura_destello") || nvn::nvn2::g_features) && (++p3r_probe_n % 10 == 1)) record_probe(probe, slot.cmd, *t, w.crop);', 1)
+    k = "constexpr int kProbeW = 16, kProbeH = 9;"
+    if s.count(k) != 1: return None
+    s = s.replace(k, "constexpr int kProbeW = 64, kProbeH = 36;\nstatic int p3r_probe_n = 0;", 1)
+    r = "    VkBufferImageCopy regions[kProbeW * kProbeH] = {};"
+    if s.count(r) != 1: return None
+    s = s.replace(r, "    static VkBufferImageCopy regions[kProbeW * kProbeH];\n    memset(regions, 0, sizeof regions);", 1)
     if '#include "nnsdk/nvn/nvn2_bindless.h"' not in s:
         s = s.replace('#include "nnsdk/nvn/nvn.h"\n', '#include "nnsdk/nvn/nvn.h"\n#include "nnsdk/nvn/nvn2_bindless.h"\n', 1)
     return s
@@ -1026,9 +1033,9 @@ def draw_trace(s):
             shown += b;
         }
         const Texture* c0 = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
-        NVN_LOG("traza P3R frame %llu draw %d:%s | %d colores %ux%u fmt 0x%x | %s\n", static_cast<unsigned long long>(frame_), p3r_n,
+        NVN_LOG("traza P3R frame %llu draw %d:%s | %d colores %ux%u fmt 0x%x rt %p | %s\n", static_cast<unsigned long long>(frame_), p3r_n,
                 shown.c_str(), static_cast<int>(st_.rt.count), c0 ? c0->desc.width : 0, c0 ? c0->desc.height : 0,
-                c0 ? c0->desc.format : 0, skipped_draws_ != p3r_sk0 ? "SALTADO" : "dibujado");
+                c0 ? c0->desc.format : 0, static_cast<const void*>(c0), skipped_draws_ != p3r_sk0 ? "SALTADO" : "dibujado");
         // Los primeros 3 draws de cada pixel shader: parámetros, estado y datos de entrada (qué hace que salga negro).
         static std::map<uint64_t, int> seen;
         const ProgramStage* fps = st_.stages[static_cast<int>(Stage::Fragment)];
@@ -1046,6 +1053,15 @@ def draw_trace(s):
                 for (int k = 0; k < 20; k++) { char b[24]; snprintf(b, sizeof b, " %g", uf[k]); t += b; }
                 NVN_LOG("datos P3R   c3 del vertex (%llu bytes):%s\n", static_cast<unsigned long long>(u3.size), t.c_str());
             } else NVN_LOG("datos P3R   c3 del vertex: sin datos legibles (dir %llx, %llu bytes)\n", static_cast<unsigned long long>(u3.address), static_cast<unsigned long long>(u3.size));
+            for (int ub = 0; ub < 2; ub++) {  // uniformes del pixel shader: c3 (0) y c16 (slot 13)
+                const BufferRange pu = st_.bindings[static_cast<int>(Stage::Fragment)].uniforms[ub == 0 ? 0 : 13];
+                float pf[12] = {};
+                if (pu.address && safe_read(pf, reinterpret_cast<const void*>(pu.address), std::min<uint64_t>(pu.size, sizeof pf))) {
+                    std::string t;
+                    for (int k = 0; k < 12; k++) { char b[24]; snprintf(b, sizeof b, " %g", pf[k]); t += b; }
+                    NVN_LOG("datos P3R   %s del pixel (%llu bytes):%s\n", ub == 0 ? "c3" : "c16", static_cast<unsigned long long>(pu.size), t.c_str());
+                }
+            }
             for (uint32_t k = 0; k < 16 && k < st_.attribs.size(); k++) {
                 if (!(vps->shader.input_generics & (1ull << k))) continue;
                 const VertexAttribState at = st_.attribs[k];
@@ -1113,6 +1129,18 @@ def progress_log(s):
     if "#include <set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <map>\n#include <set>\n", 1)
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", progress_log, "executor.cpp: progreso del juego (P3R)")
+
+def present_ptr(s):
+    if "ptr %p" in s: return s
+    a = 'if (presents++ % 300 == 0)\n'
+    b = '"present %d: textura %d %s %ux%u formato %#x imagen %s, %s\\n", presents, index, t ? "sí" : "no",'
+    c = 'blitted ? "copiada" : "borrado con su color");'
+    if s.count(a) != 1 or s.count(c) != 1: return None
+    s = s.replace(a, 'if (presents++ % 300 == 0 || (nvn::nvn2::g_trace_from && presents >= nvn::nvn2::g_trace_from && presents <= nvn::nvn2::g_trace_from + 3))\n', 1)
+    s = s.replace('imagen %s, %s\\n"', 'imagen %s, %s, ptr %p\\n"', 1)
+    s = s.replace(c, 'blitted ? "copiada" : "borrado con su color", static_cast<const void*>(t));', 1)
+    return s
+edit("runtime/src/nnsdk/nvn/window.cpp", present_ptr, "window.cpp: puntero de la textura presentada (P3R)")
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
