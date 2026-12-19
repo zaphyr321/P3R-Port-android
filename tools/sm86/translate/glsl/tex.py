@@ -80,7 +80,7 @@ class TexOps:
         return f"imageStore({img}, {vec}, vec4({', '.join(vals)}));"
 
     IMG_ATOM: ClassVar[dict[str, str]] = {"ADD": "imageAtomicAdd", "MIN": "imageAtomicMin", "MAX": "imageAtomicMax",
-                                          "AND": "imageAtomicAnd", "OR": "imageAtomicOr", "XOR": "imageAtomicXor"}  # fmt: skip
+                                          "AND": "imageAtomicAnd", "OR": "imageAtomicOr", "XOR": "imageAtomicXor", "EXCH": "imageAtomicExchange"}  # fmt: skip
 
     def sured(self, i: Insn) -> str:
         """SURED: an atomic on a 32-bit texel with no result (Ryujinx SuRed); the image as r32ui (hypothesis: the
