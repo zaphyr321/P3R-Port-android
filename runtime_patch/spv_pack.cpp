@@ -295,7 +295,7 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     }
     using nvnshader::Resource;
     t = nvnshader::Translated{};
-    t.stage = st->s == "vs" ? nvnshader::Stage::Vertex : st->s == "ps" ? nvnshader::Stage::Fragment : nvnshader::Stage::Compute;
+    t.stage = st->s == "vs" ? nvnshader::Stage::Vertex : st->s == "gs" ? nvnshader::Stage::Geometry : st->s == "ps" ? nvnshader::Stage::Fragment : nvnshader::Stage::Compute;
     t.spirv.resize(spv.size() / 4);
     memcpy(t.spirv.data(), spv.data(), spv.size());
     if (!nvn::nvn2::g_bda) {  // OpCapability PhysicalStorageBufferAddresses (5347) sin la función activa: rechazar

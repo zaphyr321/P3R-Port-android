@@ -4,4 +4,11 @@ are mixins in alu.py, mem.py, tex.py and thread.py, the declarations before main
 from glsl.common import Unsupported
 from glsl.core import Builder, compute_shape, translate
 
-__all__ = ["Builder", "Unsupported", "compute_shape", "translate"]
+from glsl.geom import translate_gs as _translate_gs
+
+
+def translate_gs(insns):
+    return _translate_gs(insns, Unsupported)
+
+
+__all__ = ["Builder", "Unsupported", "compute_shape", "translate", "translate_gs"]

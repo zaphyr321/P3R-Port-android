@@ -17,8 +17,8 @@ for sub in ("decode", "translate", "translate/frontend"):
 import program as prog  # noqa: E402
 import glsl  # noqa: E402
 
-STAGE = {0: "vs", 1: "ps", 5: "cs"}
-EXT = {"vs": "vert", "ps": "frag", "cs": "comp"}
+STAGE = {0: "vs", 1: "ps", 2: "gs", 5: "cs"}
+EXT = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom"}
 _dec = None
 
 
@@ -51,7 +51,7 @@ def one(args):
     try:
         sph, insns = _dec.program(code, stage)
         shape = glsl.compute_shape(ctrl) if stage == "cs" else None
-        text, refl = glsl.translate(sph, insns, stage, shape, b"")
+        text, refl = glsl.translate_gs(insns) if stage == "gs" else glsl.translate(sph, insns, stage, shape, b"")
     except glsl.Unsupported as e:
         return cf.stem, "Unsupported", str(e)[:140]
     except Exception as e:  # noqa: BLE001
