@@ -1257,3 +1257,18 @@ def shim_log(s):
     return s.replace(a, b + a, 1)
 edit("runtime/src/nnsdk/nvn/vk.cpp", shim_log, "vk.cpp: log del shim")
 edit("runtime/src/nnsdk/nvn/vk.cpp", lambda s: s if "<dlfcn.h>" in s else s.replace("#include ", "#include <dlfcn.h>\n#include ", 1), "vk.cpp: dlfcn.h")
+
+# 31) vk_result_name: DEVICE_LOST y demás con su número (el PanVK del usuario pierde el dispositivo en el primer submit pesado)
+def vk_names(s):
+    if "VK_ERROR_DEVICE_LOST" in s: return s
+    a = '        default: return "VkResult desconocido";'
+    if a not in s: return None
+    b = ('        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST (-4)";\n'
+         '        case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED (-5)";\n'
+         '        case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS (-10)";\n'
+         '        case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED (-11)";\n'
+         '        case VK_ERROR_FRAGMENTED_POOL: return "VK_ERROR_FRAGMENTED_POOL (-12)";\n'
+         '        case VK_TIMEOUT: return "VK_TIMEOUT (2)";\n'
+         '        case VK_NOT_READY: return "VK_NOT_READY (1)";\n')
+    return s.replace(a, b + '        default: { static thread_local char buf[40]; snprintf(buf, sizeof buf, "VkResult %d", static_cast<int>(r)); return buf; }', 1)
+edit("runtime/src/nnsdk/nvn/vk.cpp", vk_names, "vk.cpp: nombres de VkResult")
