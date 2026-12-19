@@ -1160,7 +1160,7 @@ edit("runtime/src/nnsdk/nvn/window.cpp", present_ptr, "window.cpp: puntero de la
 
 # 27) Objetos vivos para la sincronización del set 2 (ver nvn2_sync).
 def live_decl(s):
-    if "collect_live_samplers" in s: return s
+    if "uint64_t sampler_generation();" in s: return s
     a = "\nnamespace nvn {\n"
     k = s.find("namespace nvn {")
     if k < 0: return None
