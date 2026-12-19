@@ -1,9 +1,11 @@
 // vkshim (P3R): sustituye libvulkan.so para libnnsdk.so y reenvía las llamadas vk* al driver PanVK que el usuario deja
 // en <datos>/gpu_driver/ (libvulkan_panfrost.so + meta.json). Sin ese archivo, o con <datos>/no_custom_driver, usa el
-// libvulkan.so del sistema. Generado por tools/gen_vkshim.py a partir de las funciones vk* que usa el runtime.
+// libvulkan.so del sistema. Generado a partir de las funciones vk* que usa el runtime.
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <dirent.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vkshim", __VA_ARGS__)
 
 __attribute__((visibility("hidden"))) void *g_tbl[N_SYMS];
-static char g_status[1024] = "vkshim: sin iniciar";
+static char g_status[1536] = "vkshim: sin iniciar";
+static char g_logpath[700];
 __attribute__((visibility("default"))) const char *vkshim_status(void) { return g_status; }
 
 #define STUB(i, name) \
@@ -253,10 +256,140 @@ static const char *const k_names[N_SYMS] = {
     "vkWaitForFences",
 };
 
-static void missing(void) {
-    LOGI("funcion Vulkan no encontrada en el driver");
-    abort();
+
+static void vlog(const char *fmt, ...) {
+    if (!g_logpath[0]) return;
+    FILE *f = fopen(g_logpath, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
 }
+
+static void setstatus(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_status, sizeof g_status, fmt, ap);
+    va_end(ap);
+    vlog("%s", g_status);
+}
+
+static void miss_0(void) { LOGI("falta en el driver: %s", k_names[0]); vlog("falta en el driver: %s", k_names[0]); abort(); }
+static void miss_1(void) { LOGI("falta en el driver: %s", k_names[1]); vlog("falta en el driver: %s", k_names[1]); abort(); }
+static void miss_2(void) { LOGI("falta en el driver: %s", k_names[2]); vlog("falta en el driver: %s", k_names[2]); abort(); }
+static void miss_3(void) { LOGI("falta en el driver: %s", k_names[3]); vlog("falta en el driver: %s", k_names[3]); abort(); }
+static void miss_4(void) { LOGI("falta en el driver: %s", k_names[4]); vlog("falta en el driver: %s", k_names[4]); abort(); }
+static void miss_5(void) { LOGI("falta en el driver: %s", k_names[5]); vlog("falta en el driver: %s", k_names[5]); abort(); }
+static void miss_6(void) { LOGI("falta en el driver: %s", k_names[6]); vlog("falta en el driver: %s", k_names[6]); abort(); }
+static void miss_7(void) { LOGI("falta en el driver: %s", k_names[7]); vlog("falta en el driver: %s", k_names[7]); abort(); }
+static void miss_8(void) { LOGI("falta en el driver: %s", k_names[8]); vlog("falta en el driver: %s", k_names[8]); abort(); }
+static void miss_9(void) { LOGI("falta en el driver: %s", k_names[9]); vlog("falta en el driver: %s", k_names[9]); abort(); }
+static void miss_10(void) { LOGI("falta en el driver: %s", k_names[10]); vlog("falta en el driver: %s", k_names[10]); abort(); }
+static void miss_11(void) { LOGI("falta en el driver: %s", k_names[11]); vlog("falta en el driver: %s", k_names[11]); abort(); }
+static void miss_12(void) { LOGI("falta en el driver: %s", k_names[12]); vlog("falta en el driver: %s", k_names[12]); abort(); }
+static void miss_13(void) { LOGI("falta en el driver: %s", k_names[13]); vlog("falta en el driver: %s", k_names[13]); abort(); }
+static void miss_14(void) { LOGI("falta en el driver: %s", k_names[14]); vlog("falta en el driver: %s", k_names[14]); abort(); }
+static void miss_15(void) { LOGI("falta en el driver: %s", k_names[15]); vlog("falta en el driver: %s", k_names[15]); abort(); }
+static void miss_16(void) { LOGI("falta en el driver: %s", k_names[16]); vlog("falta en el driver: %s", k_names[16]); abort(); }
+static void miss_17(void) { LOGI("falta en el driver: %s", k_names[17]); vlog("falta en el driver: %s", k_names[17]); abort(); }
+static void miss_18(void) { LOGI("falta en el driver: %s", k_names[18]); vlog("falta en el driver: %s", k_names[18]); abort(); }
+static void miss_19(void) { LOGI("falta en el driver: %s", k_names[19]); vlog("falta en el driver: %s", k_names[19]); abort(); }
+static void miss_20(void) { LOGI("falta en el driver: %s", k_names[20]); vlog("falta en el driver: %s", k_names[20]); abort(); }
+static void miss_21(void) { LOGI("falta en el driver: %s", k_names[21]); vlog("falta en el driver: %s", k_names[21]); abort(); }
+static void miss_22(void) { LOGI("falta en el driver: %s", k_names[22]); vlog("falta en el driver: %s", k_names[22]); abort(); }
+static void miss_23(void) { LOGI("falta en el driver: %s", k_names[23]); vlog("falta en el driver: %s", k_names[23]); abort(); }
+static void miss_24(void) { LOGI("falta en el driver: %s", k_names[24]); vlog("falta en el driver: %s", k_names[24]); abort(); }
+static void miss_25(void) { LOGI("falta en el driver: %s", k_names[25]); vlog("falta en el driver: %s", k_names[25]); abort(); }
+static void miss_26(void) { LOGI("falta en el driver: %s", k_names[26]); vlog("falta en el driver: %s", k_names[26]); abort(); }
+static void miss_27(void) { LOGI("falta en el driver: %s", k_names[27]); vlog("falta en el driver: %s", k_names[27]); abort(); }
+static void miss_28(void) { LOGI("falta en el driver: %s", k_names[28]); vlog("falta en el driver: %s", k_names[28]); abort(); }
+static void miss_29(void) { LOGI("falta en el driver: %s", k_names[29]); vlog("falta en el driver: %s", k_names[29]); abort(); }
+static void miss_30(void) { LOGI("falta en el driver: %s", k_names[30]); vlog("falta en el driver: %s", k_names[30]); abort(); }
+static void miss_31(void) { LOGI("falta en el driver: %s", k_names[31]); vlog("falta en el driver: %s", k_names[31]); abort(); }
+static void miss_32(void) { LOGI("falta en el driver: %s", k_names[32]); vlog("falta en el driver: %s", k_names[32]); abort(); }
+static void miss_33(void) { LOGI("falta en el driver: %s", k_names[33]); vlog("falta en el driver: %s", k_names[33]); abort(); }
+static void miss_34(void) { LOGI("falta en el driver: %s", k_names[34]); vlog("falta en el driver: %s", k_names[34]); abort(); }
+static void miss_35(void) { LOGI("falta en el driver: %s", k_names[35]); vlog("falta en el driver: %s", k_names[35]); abort(); }
+static void miss_36(void) { LOGI("falta en el driver: %s", k_names[36]); vlog("falta en el driver: %s", k_names[36]); abort(); }
+static void miss_37(void) { LOGI("falta en el driver: %s", k_names[37]); vlog("falta en el driver: %s", k_names[37]); abort(); }
+static void miss_38(void) { LOGI("falta en el driver: %s", k_names[38]); vlog("falta en el driver: %s", k_names[38]); abort(); }
+static void miss_39(void) { LOGI("falta en el driver: %s", k_names[39]); vlog("falta en el driver: %s", k_names[39]); abort(); }
+static void miss_40(void) { LOGI("falta en el driver: %s", k_names[40]); vlog("falta en el driver: %s", k_names[40]); abort(); }
+static void miss_41(void) { LOGI("falta en el driver: %s", k_names[41]); vlog("falta en el driver: %s", k_names[41]); abort(); }
+static void miss_42(void) { LOGI("falta en el driver: %s", k_names[42]); vlog("falta en el driver: %s", k_names[42]); abort(); }
+static void miss_43(void) { LOGI("falta en el driver: %s", k_names[43]); vlog("falta en el driver: %s", k_names[43]); abort(); }
+static void miss_44(void) { LOGI("falta en el driver: %s", k_names[44]); vlog("falta en el driver: %s", k_names[44]); abort(); }
+static void miss_45(void) { LOGI("falta en el driver: %s", k_names[45]); vlog("falta en el driver: %s", k_names[45]); abort(); }
+static void miss_46(void) { LOGI("falta en el driver: %s", k_names[46]); vlog("falta en el driver: %s", k_names[46]); abort(); }
+static void miss_47(void) { LOGI("falta en el driver: %s", k_names[47]); vlog("falta en el driver: %s", k_names[47]); abort(); }
+static void miss_48(void) { LOGI("falta en el driver: %s", k_names[48]); vlog("falta en el driver: %s", k_names[48]); abort(); }
+static void miss_49(void) { LOGI("falta en el driver: %s", k_names[49]); vlog("falta en el driver: %s", k_names[49]); abort(); }
+static void miss_50(void) { LOGI("falta en el driver: %s", k_names[50]); vlog("falta en el driver: %s", k_names[50]); abort(); }
+static void miss_51(void) { LOGI("falta en el driver: %s", k_names[51]); vlog("falta en el driver: %s", k_names[51]); abort(); }
+static void miss_52(void) { LOGI("falta en el driver: %s", k_names[52]); vlog("falta en el driver: %s", k_names[52]); abort(); }
+static void miss_53(void) { LOGI("falta en el driver: %s", k_names[53]); vlog("falta en el driver: %s", k_names[53]); abort(); }
+static void miss_54(void) { LOGI("falta en el driver: %s", k_names[54]); vlog("falta en el driver: %s", k_names[54]); abort(); }
+static void miss_55(void) { LOGI("falta en el driver: %s", k_names[55]); vlog("falta en el driver: %s", k_names[55]); abort(); }
+static void miss_56(void) { LOGI("falta en el driver: %s", k_names[56]); vlog("falta en el driver: %s", k_names[56]); abort(); }
+static void miss_57(void) { LOGI("falta en el driver: %s", k_names[57]); vlog("falta en el driver: %s", k_names[57]); abort(); }
+static void miss_58(void) { LOGI("falta en el driver: %s", k_names[58]); vlog("falta en el driver: %s", k_names[58]); abort(); }
+static void miss_59(void) { LOGI("falta en el driver: %s", k_names[59]); vlog("falta en el driver: %s", k_names[59]); abort(); }
+static void miss_60(void) { LOGI("falta en el driver: %s", k_names[60]); vlog("falta en el driver: %s", k_names[60]); abort(); }
+static void miss_61(void) { LOGI("falta en el driver: %s", k_names[61]); vlog("falta en el driver: %s", k_names[61]); abort(); }
+static void miss_62(void) { LOGI("falta en el driver: %s", k_names[62]); vlog("falta en el driver: %s", k_names[62]); abort(); }
+static void miss_63(void) { LOGI("falta en el driver: %s", k_names[63]); vlog("falta en el driver: %s", k_names[63]); abort(); }
+static void miss_64(void) { LOGI("falta en el driver: %s", k_names[64]); vlog("falta en el driver: %s", k_names[64]); abort(); }
+static void miss_65(void) { LOGI("falta en el driver: %s", k_names[65]); vlog("falta en el driver: %s", k_names[65]); abort(); }
+static void miss_66(void) { LOGI("falta en el driver: %s", k_names[66]); vlog("falta en el driver: %s", k_names[66]); abort(); }
+static void miss_67(void) { LOGI("falta en el driver: %s", k_names[67]); vlog("falta en el driver: %s", k_names[67]); abort(); }
+static void miss_68(void) { LOGI("falta en el driver: %s", k_names[68]); vlog("falta en el driver: %s", k_names[68]); abort(); }
+static void miss_69(void) { LOGI("falta en el driver: %s", k_names[69]); vlog("falta en el driver: %s", k_names[69]); abort(); }
+static void miss_70(void) { LOGI("falta en el driver: %s", k_names[70]); vlog("falta en el driver: %s", k_names[70]); abort(); }
+static void miss_71(void) { LOGI("falta en el driver: %s", k_names[71]); vlog("falta en el driver: %s", k_names[71]); abort(); }
+static void miss_72(void) { LOGI("falta en el driver: %s", k_names[72]); vlog("falta en el driver: %s", k_names[72]); abort(); }
+static void miss_73(void) { LOGI("falta en el driver: %s", k_names[73]); vlog("falta en el driver: %s", k_names[73]); abort(); }
+static void miss_74(void) { LOGI("falta en el driver: %s", k_names[74]); vlog("falta en el driver: %s", k_names[74]); abort(); }
+static void miss_75(void) { LOGI("falta en el driver: %s", k_names[75]); vlog("falta en el driver: %s", k_names[75]); abort(); }
+static void miss_76(void) { LOGI("falta en el driver: %s", k_names[76]); vlog("falta en el driver: %s", k_names[76]); abort(); }
+static void miss_77(void) { LOGI("falta en el driver: %s", k_names[77]); vlog("falta en el driver: %s", k_names[77]); abort(); }
+static void miss_78(void) { LOGI("falta en el driver: %s", k_names[78]); vlog("falta en el driver: %s", k_names[78]); abort(); }
+static void miss_79(void) { LOGI("falta en el driver: %s", k_names[79]); vlog("falta en el driver: %s", k_names[79]); abort(); }
+static void miss_80(void) { LOGI("falta en el driver: %s", k_names[80]); vlog("falta en el driver: %s", k_names[80]); abort(); }
+static void miss_81(void) { LOGI("falta en el driver: %s", k_names[81]); vlog("falta en el driver: %s", k_names[81]); abort(); }
+static void miss_82(void) { LOGI("falta en el driver: %s", k_names[82]); vlog("falta en el driver: %s", k_names[82]); abort(); }
+static void miss_83(void) { LOGI("falta en el driver: %s", k_names[83]); vlog("falta en el driver: %s", k_names[83]); abort(); }
+static void miss_84(void) { LOGI("falta en el driver: %s", k_names[84]); vlog("falta en el driver: %s", k_names[84]); abort(); }
+static void miss_85(void) { LOGI("falta en el driver: %s", k_names[85]); vlog("falta en el driver: %s", k_names[85]); abort(); }
+static void miss_86(void) { LOGI("falta en el driver: %s", k_names[86]); vlog("falta en el driver: %s", k_names[86]); abort(); }
+static void miss_87(void) { LOGI("falta en el driver: %s", k_names[87]); vlog("falta en el driver: %s", k_names[87]); abort(); }
+static void miss_88(void) { LOGI("falta en el driver: %s", k_names[88]); vlog("falta en el driver: %s", k_names[88]); abort(); }
+static void miss_89(void) { LOGI("falta en el driver: %s", k_names[89]); vlog("falta en el driver: %s", k_names[89]); abort(); }
+static void miss_90(void) { LOGI("falta en el driver: %s", k_names[90]); vlog("falta en el driver: %s", k_names[90]); abort(); }
+static void miss_91(void) { LOGI("falta en el driver: %s", k_names[91]); vlog("falta en el driver: %s", k_names[91]); abort(); }
+static void miss_92(void) { LOGI("falta en el driver: %s", k_names[92]); vlog("falta en el driver: %s", k_names[92]); abort(); }
+static void miss_93(void) { LOGI("falta en el driver: %s", k_names[93]); vlog("falta en el driver: %s", k_names[93]); abort(); }
+static void miss_94(void) { LOGI("falta en el driver: %s", k_names[94]); vlog("falta en el driver: %s", k_names[94]); abort(); }
+static void miss_95(void) { LOGI("falta en el driver: %s", k_names[95]); vlog("falta en el driver: %s", k_names[95]); abort(); }
+static void miss_96(void) { LOGI("falta en el driver: %s", k_names[96]); vlog("falta en el driver: %s", k_names[96]); abort(); }
+static void miss_97(void) { LOGI("falta en el driver: %s", k_names[97]); vlog("falta en el driver: %s", k_names[97]); abort(); }
+static void miss_98(void) { LOGI("falta en el driver: %s", k_names[98]); vlog("falta en el driver: %s", k_names[98]); abort(); }
+static void miss_99(void) { LOGI("falta en el driver: %s", k_names[99]); vlog("falta en el driver: %s", k_names[99]); abort(); }
+static void miss_100(void) { LOGI("falta en el driver: %s", k_names[100]); vlog("falta en el driver: %s", k_names[100]); abort(); }
+static void miss_101(void) { LOGI("falta en el driver: %s", k_names[101]); vlog("falta en el driver: %s", k_names[101]); abort(); }
+static void miss_102(void) { LOGI("falta en el driver: %s", k_names[102]); vlog("falta en el driver: %s", k_names[102]); abort(); }
+static void miss_103(void) { LOGI("falta en el driver: %s", k_names[103]); vlog("falta en el driver: %s", k_names[103]); abort(); }
+static void miss_104(void) { LOGI("falta en el driver: %s", k_names[104]); vlog("falta en el driver: %s", k_names[104]); abort(); }
+static void miss_105(void) { LOGI("falta en el driver: %s", k_names[105]); vlog("falta en el driver: %s", k_names[105]); abort(); }
+static void miss_106(void) { LOGI("falta en el driver: %s", k_names[106]); vlog("falta en el driver: %s", k_names[106]); abort(); }
+static void miss_107(void) { LOGI("falta en el driver: %s", k_names[107]); vlog("falta en el driver: %s", k_names[107]); abort(); }
+static void miss_108(void) { LOGI("falta en el driver: %s", k_names[108]); vlog("falta en el driver: %s", k_names[108]); abort(); }
+static void miss_109(void) { LOGI("falta en el driver: %s", k_names[109]); vlog("falta en el driver: %s", k_names[109]); abort(); }
+static void miss_110(void) { LOGI("falta en el driver: %s", k_names[110]); vlog("falta en el driver: %s", k_names[110]); abort(); }
+static void miss_111(void) { LOGI("falta en el driver: %s", k_names[111]); vlog("falta en el driver: %s", k_names[111]); abort(); }
+static void (*const k_miss[N_SYMS])(void) = {miss_0,miss_1,miss_2,miss_3,miss_4,miss_5,miss_6,miss_7,miss_8,miss_9,miss_10,miss_11,miss_12,miss_13,miss_14,miss_15,miss_16,miss_17,miss_18,miss_19,miss_20,miss_21,miss_22,miss_23,miss_24,miss_25,miss_26,miss_27,miss_28,miss_29,miss_30,miss_31,miss_32,miss_33,miss_34,miss_35,miss_36,miss_37,miss_38,miss_39,miss_40,miss_41,miss_42,miss_43,miss_44,miss_45,miss_46,miss_47,miss_48,miss_49,miss_50,miss_51,miss_52,miss_53,miss_54,miss_55,miss_56,miss_57,miss_58,miss_59,miss_60,miss_61,miss_62,miss_63,miss_64,miss_65,miss_66,miss_67,miss_68,miss_69,miss_70,miss_71,miss_72,miss_73,miss_74,miss_75,miss_76,miss_77,miss_78,miss_79,miss_80,miss_81,miss_82,miss_83,miss_84,miss_85,miss_86,miss_87,miss_88,miss_89,miss_90,miss_91,miss_92,miss_93,miss_94,miss_95,miss_96,miss_97,miss_98,miss_99,miss_100,miss_101,miss_102,miss_103,miss_104,miss_105,miss_106,miss_107,miss_108,miss_109,miss_110,miss_111};
 
 static int exists(const char *p) { return access(p, F_OK) == 0; }
 
@@ -272,7 +405,7 @@ static int copy_file(const char *src, const char *dst) {
     if (!a) return 0;
     FILE *b = fopen(tmp, "wb");
     if (!b) { fclose(a); return 0; }
-    char buf[65536];
+    static char buf[65536];
     size_t n;
     int ok = 1;
     while ((n = fread(buf, 1, sizeof buf, a)) > 0)
@@ -284,75 +417,142 @@ static int copy_file(const char *src, const char *dst) {
     return rename(tmp, dst) == 0;
 }
 
-static const char *data_dir(char *out, size_t n) {
-    const char *cands[] = {getenv("NIER_DATA"), "/storage/emulated/0/P3R_Extracted", "/sdcard/P3R_Extracted"};
-    for (int i = 0; i < 3; i++) {
-        if (!cands[i] || !cands[i][0]) continue;
-        char probe[700];
-        snprintf(probe, sizeof probe, "%s/gpu_driver/libvulkan_panfrost.so", cands[i]);
-        char off[700];
-        snprintf(off, sizeof off, "%s/no_custom_driver", cands[i]);
-        if (exists(probe) || exists(off) || i == 0) { snprintf(out, n, "%s", cands[i]); return out; }
+static int read_text(const char *path, char *buf, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t r = fread(buf, 1, n - 1, f);
+    fclose(f);
+    buf[r] = 0;
+    return (int)r;
+}
+
+// libraryName de meta.json (por defecto libvulkan_panfrost.so)
+static void lib_name(const char *dir, char *out, size_t n) {
+    char p[900], meta[8192];
+    snprintf(out, n, "libvulkan_panfrost.so");
+    snprintf(p, sizeof p, "%s/meta.json", dir);
+    if (!read_text(p, meta, sizeof meta)) return;
+    char *k = strstr(meta, "\"libraryName\"");
+    if (!k || !(k = strchr(k + 13, ':')) || !(k = strchr(k, '"'))) return;
+    k++;
+    char *e = strchr(k, '"');
+    if (e && e > k && (size_t)(e - k) < n && !memchr(k, '/', e - k)) { memcpy(out, k, e - k); out[e - k] = 0; }
+}
+
+// ¿hay un driver en esta carpeta? (library nombrada por meta.json)
+static int driver_in(const char *dir, char *lib_out, size_t n, char *path_out, size_t m) {
+    lib_name(dir, lib_out, n);
+    snprintf(path_out, m, "%s/%s", dir, lib_out);
+    return fsize(path_out) > 0;
+}
+
+// busca un driver en root y en sus subcarpetas directas
+static int find_driver(const char *root, char *path_out, size_t m) {
+    char lib[256];
+    if (driver_in(root, lib, sizeof lib, path_out, m)) return 1;
+    DIR *d = opendir(root);
+    if (!d) return 0;
+    struct dirent *e;
+    int found = 0;
+    while (!found && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char sub[900];
+        snprintf(sub, sizeof sub, "%s/%s", root, e->d_name);
+        struct stat st;
+        if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode) && driver_in(sub, lib, sizeof lib, path_out, m)) found = 1;
     }
-    return NULL;
+    closedir(d);
+    return found;
 }
 
 static void *open_custom_driver(void) {
-    char data[600];
-    if (!data_dir(data, sizeof data)) { snprintf(g_status, sizeof g_status, "vkshim: sin carpeta de datos, driver del sistema"); return NULL; }
-    char off[700];
-    snprintf(off, sizeof off, "%s/no_custom_driver", data);
-    if (exists(off) || exists("/sdcard/NieR/no_custom_driver")) {
-        snprintf(g_status, sizeof g_status, "vkshim: interruptor no_custom_driver, driver del sistema");
-        return NULL;
-    }
-    char src[700];
-    snprintf(src, sizeof src, "%s/gpu_driver/libvulkan_panfrost.so", data);
-    if (!exists(src)) { snprintf(g_status, sizeof g_status, "vkshim: no hay %s, driver del sistema", src); return NULL; }
-
     char pkg[256] = {0};
     FILE *f = fopen("/proc/self/cmdline", "r");
     if (f) { fread(pkg, 1, sizeof pkg - 1, f); fclose(f); }
-    if (!pkg[0] || strchr(pkg, '/')) { snprintf(g_status, sizeof g_status, "vkshim: paquete desconocido"); return NULL; }
-    char root[600], dst[700];
-    snprintf(root, sizeof root, "/data/data/%s/files", pkg);
-    mkdir(root, 0700);
-    snprintf(root, sizeof root, "/data/data/%s/files/gpu_driver", pkg);
-    mkdir(root, 0700);
-    snprintf(dst, sizeof dst, "%s/libvulkan_panfrost.so", root);
-    long ss = fsize(src), ds = fsize(dst);
+    if (!pkg[0] || strchr(pkg, '/')) { setstatus("vkshim: paquete desconocido"); return NULL; }
+
+    const char *env = getenv("NIER_DATA");
+    char c_ext[600], c_priv[600], c_ext_a[600], c_sd[600];
+    snprintf(c_ext, sizeof c_ext, "/storage/emulated/0/P3R_Extracted");
+    snprintf(c_sd, sizeof c_sd, "/sdcard/P3R_Extracted");
+    snprintf(c_ext_a, sizeof c_ext_a, "/storage/emulated/0/Android/data/%s/files", pkg);
+    snprintf(c_priv, sizeof c_priv, "/data/data/%s/files", pkg);
+    const char *datas[] = {env, c_ext, c_sd, c_ext_a, c_priv};
+
+    // carpeta de registro: la primera de datos donde se pueda escribir
+    for (int i = 0; i < 5; i++) {
+        if (!datas[i] || !datas[i][0]) continue;
+        char t[800];
+        snprintf(t, sizeof t, "%s/vkshim.log", datas[i]);
+        FILE *lf = fopen(t, "a");
+        if (lf) { fclose(lf); snprintf(g_logpath, sizeof g_logpath, "%s", t); break; }
+    }
+    vlog("--- vkshim, paquete %s, NIER_DATA=%s", pkg, env ? env : "(sin definir)");
+
+    for (int i = 0; i < 5; i++) {
+        if (!datas[i] || !datas[i][0]) continue;
+        char off[800];
+        snprintf(off, sizeof off, "%s/no_custom_driver", datas[i]);
+        if (exists(off)) { setstatus("vkshim: interruptor %s, driver del sistema", off); return NULL; }
+    }
+    if (exists("/sdcard/NieR/no_custom_driver")) { setstatus("vkshim: interruptor no_custom_driver, driver del sistema"); return NULL; }
+
+    char src[1000] = {0};
+    int privdir = 0;
+    for (int i = 0; i < 5 && !src[0]; i++) {
+        if (!datas[i] || !datas[i][0]) continue;
+        char root[800];
+        snprintf(root, sizeof root, "%s/gpu_driver", datas[i]);
+        int ok = find_driver(root, src, sizeof src);
+        vlog("busco en %s: %s", root, ok ? src : "nada");
+        if (ok) privdir = (i == 4);
+        else src[0] = 0;
+    }
+    if (!src[0]) { setstatus("vkshim: no hay driver en gpu_driver (ni en datos ni en el paquete), driver del sistema"); return NULL; }
+
+    char dst[1000];
+    const char *use = src;
     int copied = 0;
-    if (ss <= 0) { snprintf(g_status, sizeof g_status, "vkshim: %s vacio", src); return NULL; }
-    if (ss != ds) {
-        if (!copy_file(src, dst)) {
-            snprintf(g_status, sizeof g_status, "vkshim: no se pudo copiar el driver a %s (errno %d), driver del sistema", dst, errno);
-            return NULL;
+    long ss = fsize(src);
+    if (!privdir) {  // fuera de /data/data: copiar a una carpeta propia del paquete para poder dlopen
+        char root[700];
+        snprintf(root, sizeof root, "%s/gpu_driver_run", c_priv);
+        mkdir(c_priv, 0700);
+        mkdir(root, 0700);
+        const char *base = strrchr(src, '/');
+        snprintf(dst, sizeof dst, "%s%s", root, base ? base : "/libvulkan_panfrost.so");
+        if (fsize(dst) != ss) {
+            if (!copy_file(src, dst)) {
+                setstatus("vkshim: no se pudo copiar %s a %s (errno %d), driver del sistema", src, dst, errno);
+                return NULL;
+            }
+            copied = 1;
         }
-        copied = 1;
+        use = dst;
     }
-    void *h = dlopen(dst, RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        snprintf(g_status, sizeof g_status, "vkshim: dlopen %s fallo: %s", dst, dlerror());
-        return NULL;
-    }
-    snprintf(g_status, sizeof g_status, "vkshim: driver PanVK cargado desde %s (%ld bytes%s)", dst, ss, copied ? ", copiado ahora" : "");
+    void *h = dlopen(use, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { setstatus("vkshim: dlopen %s fallo: %s", use, dlerror()); return NULL; }
+    setstatus("vkshim: driver PanVK cargado desde %s (origen %s, %ld bytes%s)", use, src, ss, copied ? ", copiado ahora" : "");
     return h;
 }
 
 __attribute__((constructor)) static void vkshim_init(void) {
     void *h = open_custom_driver();
     if (!h) {
-        char tail[512];
+        char tail[600];
         snprintf(tail, sizeof tail, "%s", g_status);
         h = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        snprintf(g_status, sizeof g_status, "%s; libvulkan.so del sistema -> %p", tail, h);
+        setstatus("%s; libvulkan.so del sistema -> %p", tail, h);
     }
     LOGI("%s", g_status);
     typedef void *(*icd_gipa_t)(void *, const char *);
     icd_gipa_t icd = h ? (icd_gipa_t)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+    int faltan = 0;
     for (int i = 0; i < N_SYMS; i++) {
         void *p = h ? dlsym(h, k_names[i]) : NULL;
         if (!p && icd) p = icd(NULL, k_names[i]);
-        g_tbl[i] = p ? p : (void *)&missing;
+        if (!p) { faltan++; vlog("sin resolver: %s", k_names[i]); }
+        g_tbl[i] = p ? p : (void *)k_miss[i];
     }
+    vlog("símbolos sin resolver: %d de %d (vk_icdGetInstanceProcAddr %s)", faltan, N_SYMS, icd ? "sí" : "no");
 }
