@@ -1237,3 +1237,23 @@ def paint_test(s):
          '    }\n')
     return s.replace(a, b + a, 1)
 edit("runtime/src/nnsdk/nvn/window.cpp", paint_test, "window.cpp: prueba pintar_ventana (P3R)")
+
+# 30) vkshim: libnnsdk.so enlaza con libvkshim.so (en vez de libvulkan.so); el shim carga el PanVK del usuario (<datos>/gpu_driver).
+(ROOT / "runtime/src/vkshim.c").write_text((RP / "vkshim.c").read_text(encoding="utf-8"), encoding="utf-8")
+print("ok  copy vkshim.c")
+def shim_cmake(s):
+    if "add_library(vkshim" in s: return s
+    a = "target_link_libraries(nnsdk PRIVATE vulkan android mediandk aaudio z)"
+    if a not in s: return None
+    return s.replace(a, "add_library(vkshim SHARED src/vkshim.c)\ntarget_link_libraries(vkshim PRIVATE log dl)\n"
+                        "target_link_libraries(nnsdk PRIVATE vkshim android mediandk aaudio z)", 1)
+edit("runtime/CMakeLists.txt", shim_cmake, "CMake: vkshim")
+edit("tools/build_apk.sh", lambda s: s if "libvkshim.so" in s else (s.replace('"$BUILD/libnnsdk.so" "$STAGE', '"$BUILD/libnnsdk.so" "$BUILD/libvkshim.so" "$STAGE', 1) if '"$BUILD/libnnsdk.so" "$STAGE' in s else None), "build_apk: libvkshim.so")
+def shim_log(s):
+    if "vkshim_status" in s: return s
+    a = '    uint32_t ext_count = 0;\n'
+    if s.count(a) < 1: return None
+    b = ('    if (auto st = reinterpret_cast<const char* (*)()>(dlsym(RTLD_DEFAULT, "vkshim_status"))) NVN_LOG("%s\\n", st());\n\n')
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/vk.cpp", shim_log, "vk.cpp: log del shim")
+edit("runtime/src/nnsdk/nvn/vk.cpp", lambda s: s if "<dlfcn.h>" in s else s.replace("#include ", "#include <dlfcn.h>\n#include ", 1), "vk.cpp: dlfcn.h")
