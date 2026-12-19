@@ -9,6 +9,8 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -263,6 +265,62 @@ size_t init() {
     return g_count;
 }
 
+
+// Prueba de pintura (<datos>/pintar_dibujos): los pixel shaders de P3R escriben blanco opaco en la salida 0.
+// Si con esto la pantalla sigue en negro, el fallo está en la rasterización/estado y no en el contenido de los shaders.
+static bool paint_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* d = getenv("NIER_DATA");
+        std::string p = std::string(d ? d : "") + "/pintar_dibujos";
+        on = (d && access(p.c_str(), F_OK) == 0) ? 1 : 0;
+    }
+    return on == 1;
+}
+
+static void paint_ps(std::vector<uint32_t>& w, uint64_t hash) {
+    if (w.size() < 6) return;
+    uint32_t v_out = 0, v_ptr = 0, first_fn = 0;
+    std::vector<uint32_t> loc0;
+    std::unordered_map<uint32_t, uint32_t> ptr_pointee, vec_comp, vec_n;
+    for (size_t i = 5; i < w.size();) {
+        uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        if (!len || i + len > w.size()) return;
+        if (op == 71 && len >= 4 && w[i + 2] == 30 && w[i + 3] == 0) loc0.push_back(w[i + 1]);
+        if (op == 32 && len >= 4 && w[i + 2] == 3) ptr_pointee[w[i + 1]] = w[i + 3];
+        if (op == 23 && len >= 4) { vec_comp[w[i + 1]] = w[i + 2]; vec_n[w[i + 1]] = w[i + 3]; }
+        if (op == 59 && len >= 4 && w[i + 3] == 3)
+            for (uint32_t id : loc0) if (id == w[i + 2] && !v_out) { v_out = w[i + 2]; v_ptr = w[i + 1]; }
+        if (op == 54 && !first_fn) { first_fn = static_cast<uint32_t>(i); break; }
+        i += len;
+    }
+    if (!v_out || !first_fn || !ptr_pointee.count(v_ptr)) return;
+    const uint32_t t4 = ptr_pointee[v_ptr];
+    if (!vec_n.count(t4) || vec_n[t4] != 4) return;
+    const uint32_t tf = vec_comp[t4], c1 = w[3], c0 = w[3] + 1, cc = w[3] + 2;
+    float one = 1.f;
+    uint32_t onew;
+    memcpy(&onew, &one, 4);
+    const uint32_t ins[] = {(4u << 16) | 43u, tf, c1, onew, (4u << 16) | 43u, tf, c0, 0u,
+                            (7u << 16) | 44u, t4, cc, c1, c0, c1, c1};
+    w.insert(w.begin() + first_fn, std::begin(ins), std::end(ins));
+    w[3] += 3;
+    int n = 0;
+    std::vector<uint32_t> chains;
+    for (size_t i = first_fn + 15; i < w.size();) {
+        uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        if (!len) break;
+        if (op == 65 && len >= 5 && w[i + 3] == v_out) chains.push_back(w[i + 2]);
+        if (op == 62 && len >= 3) {
+            if (w[i + 1] == v_out) { w[i + 2] = cc; n++; }
+            else for (uint32_t c : chains) if (c == w[i + 1]) { w[i + 2] = c1; n++; break; }  // escritura por componente: 1.0
+        }
+        i += len;
+    }
+    fprintf(stdout, "[nvn] pintar_dibujos: pixel shader %016llx -> blanco (%d escrituras)\n", (unsigned long long)hash, n);
+    fflush(stdout);
+}
+
 bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     init();
     Entry es, ej;
@@ -298,6 +356,7 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     t.stage = st->s == "vs" ? nvnshader::Stage::Vertex : st->s == "gs" ? nvnshader::Stage::Geometry : st->s == "ps" ? nvnshader::Stage::Fragment : nvnshader::Stage::Compute;
     t.spirv.resize(spv.size() / 4);
     memcpy(t.spirv.data(), spv.data(), spv.size());
+    if (t.stage == nvnshader::Stage::Fragment && paint_enabled()) paint_ps(t.spirv, hash);
     if (!nvn::nvn2::g_bda) {  // OpCapability PhysicalStorageBufferAddresses (5347) sin la función activa: rechazar
         for (size_t w = 5; w + 1 < t.spirv.size();) {
             uint32_t op = t.spirv[w] & 0xFFFF, len = t.spirv[w] >> 16;
