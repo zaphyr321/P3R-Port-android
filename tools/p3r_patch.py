@@ -1124,6 +1124,7 @@ def progress_log(s):
             { static int pg_last = -1, pg_trig = 0;
               if (pg_frame >= 100 && pg_last >= 0 && (pg_draws * 2 >= pg_last * 3 || pg_draws * 3 <= pg_last * 2) && pg_trig < 3 && frame_ >= nvn::nvn2::g_trace_from + 2) {
                   pg_trig++; nvn::nvn2::g_trace_from = frame_;
+                  if (pg_trig == 1) nvn::request_trace(true);  // vuelca los render targets del frame siguiente a NieR-volcados (ppm)
                   NVN_LOG("progreso P3R: cambia el nº de draws (%d -> %d) en el frame %llu; traza completa de ese frame y el siguiente\n", pg_last, pg_draws, static_cast<unsigned long long>(frame_));
                   fflush(stdout);
               }
