@@ -771,6 +771,20 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
     bool any = false;
     for (int s = 0; s < kStages; s++) any |= stages[s] && stages[s]->shader.nvn2;
     if (!any || off || !nvn::nvn2::g_features || !nvn::nvn2::ensure_init() || !st_.texture_pool) return;
+    // Objetos del juego vivos: el pool guarda punteros crudos y el juego puede recrear (nvnXInitialize) un objeto en la misma
+    // dirección, lo que libera el anterior (Objects::create). Aquí se miran todas las palabras de los UBO y todo el pool,
+    // no solo lo que usa el draw, así que no se toca nada que no siga vivo.
+    static std::unordered_set<const void*> live_t, live_s;
+    static uint64_t gen_t = ~0ull, gen_s = ~0ull;
+    if (g_textures.generation() != gen_t) {
+        gen_t = g_textures.generation();
+        live_t.clear();
+        g_textures.find_if([&](const void*, Texture& x) { live_t.insert(&x); return false; });
+    }
+    if (nvn::sampler_generation() != gen_s) {
+        gen_s = nvn::sampler_generation();
+        nvn::collect_live_samplers(live_s);
+    }
     static std::vector<std::array<VkImageView, 7>> tcache;
     static std::vector<VkSampler> scache;
     const uint32_t max_t = nvn::nvn2::max_textures(), max_s = nvn::nvn2::max_samplers();
@@ -827,6 +841,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
                 if (id >= max_t || id >= st_.texture_pool->textures.size()) { why("tex fuera del pool"); continue; }
                 const TexturePoolEntry& e = st_.texture_pool->textures[id];
                 Texture* t = e.texture;
+                if (t && !live_t.count(t)) { why("textura del pool ya destruida (el juego recreó el objeto)"); continue; }
                 if (!t) { why("entrada del pool de texturas vacía"); continue; }
                 TextureViewDesc v = e.view;
                 alias_to_target(t, v);
@@ -846,6 +861,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
                 bool smp_default = true, smp_wrote = false;
                 if (sid < max_s && st_.sampler_pool && sid < st_.sampler_pool->samplers.size()) {
                     Sampler* so = st_.sampler_pool->samplers[sid];
+                    if (so && !live_s.count(so)) so = nullptr;  // destruido por el juego: sampler por defecto
                     smp_default = !so;
                     sm = sampler(so);
                     if (sm && scache[sid] != sm) {
@@ -957,7 +973,7 @@ def all_samplers(s):
         if (sp) {
             const size_t lim = std::min<size_t>(sp->samplers.size(), max_s);
             for (size_t sid = 0; sid < lim; sid++) {
-                if (!sp->samplers[sid]) continue;
+                if (!sp->samplers[sid] || !live_s.count(sp->samplers[sid])) continue;
                 VkSampler sm = sampler(sp->samplers[sid]);
                 if (sm && scache[sid] != sm) {
                     nvn::nvn2::update_sampler(static_cast<uint32_t>(sid), sm);
@@ -1141,6 +1157,30 @@ def present_ptr(s):
     s = s.replace(c, 'blitted ? "copiada" : "borrado con su color", static_cast<const void*>(t));', 1)
     return s
 edit("runtime/src/nnsdk/nvn/window.cpp", present_ptr, "window.cpp: puntero de la textura presentada (P3R)")
+
+# 27) Objetos vivos para la sincronización del set 2 (ver nvn2_sync).
+def live_decl(s):
+    if "collect_live_samplers" in s: return s
+    a = "\nnamespace nvn {\n"
+    k = s.find("namespace nvn {")
+    if k < 0: return None
+    s = s[:k] + "namespace nvn {\nuint64_t sampler_generation();\nvoid collect_live_samplers(std::unordered_set<const void*>& out);\n}  // namespace nvn\n" + s[k:]
+    if "#include <unordered_set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <unordered_set>\n", 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", live_decl, "executor.cpp: declaración de los samplers vivos (P3R)")
+def live_def(s):
+    if "collect_live_samplers" in s: return s
+    if "#include <unordered_set>" not in s: s = s.replace("#include <algorithm>\n", "#include <algorithm>\n#include <unordered_set>\n", 1)
+    return s + """
+namespace nvn {
+uint64_t sampler_generation() { return g_samplers.generation(); }
+void collect_live_samplers(std::unordered_set<const void*>& out) {
+    out.clear();
+    g_samplers.find_if([&](const void*, Sampler& x) { out.insert(&x); return false; });
+}
+}  // namespace nvn
+"""
+edit("runtime/src/nnsdk/nvn/texture.cpp", live_def, "texture.cpp: samplers vivos (P3R)")
 
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
