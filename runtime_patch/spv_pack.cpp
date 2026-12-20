@@ -246,6 +246,7 @@ size_t init() {
         }
         closedir(d);
     }
+    std::sort(zips.begin(), zips.end());  // orden estable: p3r_spirv_z... pisa a los anteriores
     for (const std::string& z : zips) {
         // add_zip no toma el mutex
         add_zip(z);
@@ -583,6 +584,10 @@ const uint32_t kPassFs[] = {0x07230203,0x00010500,0x0008000b,0x00000006,0x000000
 
 bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     init();
+    if (hash == 0x5eab6d9f996ffb26ull) {  // prueba del VS de la UI: con <datos>/prueba_vs_a se usa la variante A (huella+1 en el paquete)
+        static const bool a = access((data_dir() + "/prueba_vs_a").c_str(), F_OK) == 0;
+        if (a) hash += 1;
+    }
     std::vector<uint8_t> spv, js;
     Entry es, ej;
     bool in_pack = false;
