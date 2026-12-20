@@ -324,6 +324,29 @@ static void paint_ps(std::vector<uint32_t>& w, uint64_t hash) {
     fflush(stdout);
 }
 
+// Los bindings del traductor (Support 0, cb 1..) son por etapa; el ejecutor junta todas las etapas en UN set 0, así que VS y PS
+// chocaban (mismo binding en un VkDescriptorSetLayout: UB). Se desplazan por etapa (16 por índice de etapa) en el SPIR-V
+// (OpDecorate Binding de las variables del set 0) y en los recursos; los offsets dinámicos salen en orden de binding.
+static void bump_set0_bindings(std::vector<uint32_t>& w, uint32_t add) {
+    if (!add || w.size() < 6) return;
+    std::unordered_map<uint32_t, uint32_t> set_of;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        if (!len || i + len > w.size()) return;
+        if (op == 71 && len >= 4 && w[i + 2] == 34) set_of[w[i + 1]] = w[i + 3];  // DescriptorSet
+        i += len;
+    }
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        if (!len || i + len > w.size()) return;
+        if (op == 71 && len >= 4 && w[i + 2] == 33) {  // Binding
+            auto it = set_of.find(w[i + 1]);
+            if (it != set_of.end() && it->second == 0) w[i + 3] += add;
+        }
+        i += len;
+    }
+}
+
 static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std::vector<uint8_t>& js, nvnshader::Translated& t, std::string* error) {
     Val root;
     Parser ps{reinterpret_cast<const char*>(js.data()), reinterpret_cast<const char*>(js.data()) + js.size()};
@@ -397,6 +420,26 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
         t.output_generics = mask(io->get("out"));
         t.color_outputs = static_cast<uint32_t>(mask(io->get("color")));
         t.nvn2_support_ubo = io->num("support") != 0;
+    }
+    {   // bindings únicos entre etapas (ver bump_set0_bindings)
+        uint32_t idx = 0;
+        switch (t.stage) {
+            case nvnshader::Stage::Vertex: idx = 0; break;
+            case nvnshader::Stage::TessControl: idx = 1; break;
+            case nvnshader::Stage::TessEval: idx = 2; break;
+            case nvnshader::Stage::Geometry: idx = 3; break;
+            case nvnshader::Stage::Fragment: idx = 4; break;
+            default: idx = 0; break;  // compute: solo, sin desplazar
+        }
+        if (idx) {
+            bool ok = true;
+            for (const Resource& r : t.resources) ok = ok && r.set == 0 && r.binding < 16;
+            if (!ok) NVN_LOG("spv: shader %016llx: binding >= 16, puede chocar con otra etapa\n", static_cast<unsigned long long>(hash));
+            bump_set0_bindings(t.spirv, idx * 16);
+            for (Resource& r : t.resources)
+                if (r.set == 0) r.binding += idx * 16;
+        }
+        std::stable_sort(t.resources.begin(), t.resources.end(), [](const Resource& a, const Resource& b) { return a.binding < b.binding; });
     }
     return true;
 }
