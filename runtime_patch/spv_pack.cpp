@@ -2,6 +2,8 @@
 #include "nnsdk/nvn/spv_pack.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
+#include <sys/stat.h>
 #include <zlib.h>
 #include <algorithm>
 #include <cstdio>
@@ -321,24 +323,7 @@ static void paint_ps(std::vector<uint32_t>& w, uint64_t hash) {
     fflush(stdout);
 }
 
-bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
-    init();
-    Entry es, ej;
-    {
-        std::lock_guard lock(g_mutex);
-        auto a = g_spv.find(hash), b = g_json.find(hash);
-        if (a == g_spv.end() || b == g_json.end()) {
-            if (error) *error = "no está en el paquete SPIR-V de P3R";
-            return false;
-        }
-        es = a->second;
-        ej = b->second;
-    }
-    std::vector<uint8_t> spv, js;
-    if (!read_entry(es, spv) || !read_entry(ej, js) || spv.size() < 24 || spv.size() % 4) {
-        if (error) *error = "no se pudo leer el SPIR-V o su JSON";
-        return false;
-    }
+static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std::vector<uint8_t>& js, nvnshader::Translated& t, std::string* error) {
     Val root;
     Parser ps{reinterpret_cast<const char*>(js.data()), reinterpret_cast<const char*>(js.data()) + js.size()};
     if (!ps.val(root) || root.t != Val::Obj) {
@@ -413,6 +398,233 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
         t.nvn2_support_ubo = io->num("support") != 0;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shader 3 en 1 (en el dispositivo):
+//   1) caché  <datos>/spirv.bin  (registros P3RB: hash, SPIR-V, JSON de reflexión)
+//   2) compilar GLSL con shaderc (dlopen "libshaderc_shared.so") desde <datos>/glsl/sh_<huella>.{vert,frag,geom,comp}
+//      (+ .json opcional); el resultado se añade a spirv.bin
+//   3) passthrough mínimo (VS: posición fija; FS: vacío) para que la pipeline exista y el juego siga
+// El código SASS de P3R no es GLSL: la capa 2 solo se activa si hay GLSL ya traducido (p3r_batch.py --glsl-only o a mano).
+namespace {
+struct BinRec { uint64_t off; uint32_t spv, js; };
+std::unordered_map<uint64_t, BinRec> g_bin;
+bool g_bin_loaded = false;
+const char kBinMagic[4] = {'P', '3', 'R', 'B'};
+
+std::string data_dir() {
+    const char* d = getenv("NIER_DATA");
+    return d && *d ? d : "/storage/emulated/0/P3R_Extracted";
+}
+std::string bin_path() { return data_dir() + "/spirv.bin"; }
+
+void bin_load_locked() {
+    if (g_bin_loaded) return;
+    g_bin_loaded = true;
+    FILE* f = fopen(bin_path().c_str(), "rb");
+    if (!f) return;
+    for (;;) {
+        uint8_t h[20];
+        const long pos = ftell(f);
+        if (fread(h, 1, 20, f) != 20 || memcmp(h, kBinMagic, 4) != 0) break;
+        uint64_t hash = 0;
+        memcpy(&hash, h + 4, 8);
+        uint32_t a = rd32(h + 12), b = rd32(h + 16);
+        if (a > (64u << 20) || b > (1u << 20) || fseek(f, static_cast<long>(a) + static_cast<long>(b), SEEK_CUR) != 0) break;
+        g_bin[hash] = BinRec{static_cast<uint64_t>(pos) + 20, a, b};
+    }
+    fclose(f);
+    NVN_LOG("spv: spirv.bin: %zu shaders en caché\n", g_bin.size());
+}
+
+bool bin_get(uint64_t hash, std::vector<uint8_t>& spv, std::vector<uint8_t>& js) {
+    BinRec r{};
+    {
+        std::lock_guard lock(g_mutex);
+        bin_load_locked();
+        auto it = g_bin.find(hash);
+        if (it == g_bin.end()) return false;
+        r = it->second;
+    }
+    FILE* f = fopen(bin_path().c_str(), "rb");
+    if (!f) return false;
+    spv.resize(r.spv);
+    js.resize(r.js);
+    const bool ok = fseek(f, static_cast<long>(r.off), SEEK_SET) == 0 && fread(spv.data(), 1, r.spv, f) == r.spv && fread(js.data(), 1, r.js, f) == r.js;
+    fclose(f);
+    return ok;
+}
+
+void bin_append(uint64_t hash, const void* spv, uint32_t spv_n, const std::string& js) {
+    std::lock_guard lock(g_mutex);
+    bin_load_locked();
+    if (g_bin.count(hash)) return;
+    FILE* f = fopen(bin_path().c_str(), "ab");
+    if (!f) {
+        NVN_LOG("spv: no se pudo abrir %s para añadir\n", bin_path().c_str());
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    const long pos = ftell(f);
+    uint8_t h[20];
+    memcpy(h, kBinMagic, 4);
+    memcpy(h + 4, &hash, 8);
+    const uint32_t jn = static_cast<uint32_t>(js.size());
+    memcpy(h + 12, &spv_n, 4);
+    memcpy(h + 16, &jn, 4);
+    const bool ok = fwrite(h, 1, 20, f) == 20 && fwrite(spv, 1, spv_n, f) == spv_n && fwrite(js.data(), 1, jn, f) == jn;
+    fclose(f);
+    if (ok) g_bin[hash] = BinRec{static_cast<uint64_t>(pos) + 20, spv_n, jn};
+}
+
+// API C de shaderc (shaderc/shaderc.h)
+struct Shaderc {
+    void* lib = nullptr;
+    void* (*compiler_init)() = nullptr;
+    void* (*opts_init)() = nullptr;
+    void (*opts_target_env)(void*, int, uint32_t) = nullptr;
+    void* (*compile)(void*, const char*, size_t, int, const char*, const char*, const void*) = nullptr;
+    int (*status)(const void*) = nullptr;
+    size_t (*length)(const void*) = nullptr;
+    const char* (*bytes)(const void*) = nullptr;
+    const char* (*errmsg)(const void*) = nullptr;
+    void (*release)(void*) = nullptr;
+    void* compiler = nullptr;
+    void* opts = nullptr;
+};
+Shaderc& shaderc() {
+    static Shaderc sc;
+    static bool tried = false;
+    if (tried) return sc;
+    tried = true;
+    sc.lib = dlopen("libshaderc_shared.so", RTLD_NOW | RTLD_LOCAL);
+    if (!sc.lib) {
+        NVN_LOG("spv: libshaderc_shared.so no disponible (%s): sin compilación en el dispositivo\n", dlerror());
+        return sc;
+    }
+#define SC(f, n) *reinterpret_cast<void**>(&sc.f) = dlsym(sc.lib, n)
+    SC(compiler_init, "shaderc_compiler_initialize");
+    SC(opts_init, "shaderc_compile_options_initialize");
+    SC(opts_target_env, "shaderc_compile_options_set_target_env");
+    SC(compile, "shaderc_compile_into_spv");
+    SC(status, "shaderc_result_get_compilation_status");
+    SC(length, "shaderc_result_get_length");
+    SC(bytes, "shaderc_result_get_bytes");
+    SC(errmsg, "shaderc_result_get_error_message");
+    SC(release, "shaderc_result_release");
+#undef SC
+    if (!sc.compiler_init || !sc.opts_init || !sc.opts_target_env || !sc.compile || !sc.status || !sc.length || !sc.bytes || !sc.errmsg || !sc.release) {
+        NVN_LOG("spv: libshaderc_shared.so sin la API C esperada\n");
+        sc.lib = nullptr;
+        return sc;
+    }
+    sc.compiler = sc.compiler_init();
+    sc.opts = sc.opts_init();
+    sc.opts_target_env(sc.opts, 0 /*vulkan*/, (1u << 22) | (2u << 12) /*1.2*/);
+    NVN_LOG("spv: shaderc cargado (compilación GLSL en el dispositivo)\n");
+    return sc;
+}
+
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t buf[8192];
+    size_t n;
+    out.clear();
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+
+// Capa 2. true si compiló (y lo guardó en spirv.bin).
+bool compile_sidecar(uint64_t hash, std::vector<uint8_t>& spv, std::vector<uint8_t>& js, std::string* error) {
+    struct K { const char* ext; int kind; const char* stage; };
+    static const K kinds[] = {{"vert", 0, "vs"}, {"frag", 1, "ps"}, {"comp", 2, "cs"}, {"geom", 3, "gs"}};
+    char hx[17];
+    snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(hash));
+    for (const K& k : kinds) {
+        const std::string base = data_dir() + "/glsl/sh_" + hx;
+        std::vector<uint8_t> src;
+        if (!read_file(base + "." + k.ext, src)) continue;
+        Shaderc& sc = shaderc();
+        if (!sc.lib) {
+            if (error) *error = "hay GLSL pero falta libshaderc_shared.so";
+            return false;
+        }
+        const std::string name = std::string("sh_") + hx + "." + k.ext;
+        void* res = sc.compile(sc.compiler, reinterpret_cast<const char*>(src.data()), src.size(), k.kind, name.c_str(), "main", sc.opts);
+        if (!res) {
+            if (error) *error = "shaderc devolvió null";
+            return false;
+        }
+        if (sc.status(res) != 0 || sc.length(res) < 24 || sc.length(res) % 4) {
+            NVN_LOG("spv: GLSL %s no compila: %s\n", name.c_str(), sc.errmsg(res));
+            if (error) *error = "el GLSL no compila";
+            sc.release(res);
+            return false;
+        }
+        spv.assign(reinterpret_cast<const uint8_t*>(sc.bytes(res)), reinterpret_cast<const uint8_t*>(sc.bytes(res)) + sc.length(res));
+        sc.release(res);
+        if (!read_file(base + ".json", js) || js.empty()) {  // sin reflexión: solo la etapa (sin recursos)
+            const std::string j = std::string("{\"stage\":\"") + k.stage + "\",\"refl\":{},\"io\":{}}";
+            js.assign(j.begin(), j.end());
+        }
+        bin_append(hash, spv.data(), static_cast<uint32_t>(spv.size()), std::string(js.begin(), js.end()));
+        NVN_LOG("spv: %s compilado en el dispositivo (%zu bytes) y guardado en spirv.bin\n", name.c_str(), spv.size());
+        return true;
+    }
+    return false;
+}
+
+const uint32_t kPassVs[] = {0x07230203,0x00010500,0x0008000b,0x00000015,0x00000000,0x00020011,0x00000001,0x0006000b,0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,0x0006000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000d,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00060005,0x0000000b,0x505f6c67,0x65567265,0x78657472,0x00000000,0x00060006,0x0000000b,0x00000000,0x505f6c67,0x7469736f,0x006e6f69,0x00070006,0x0000000b,0x00000001,0x505f6c67,0x746e696f,0x657a6953,0x00000000,0x00070006,0x0000000b,0x00000002,0x435f6c67,0x4470696c,0x61747369,0x0065636e,0x00070006,0x0000000b,0x00000003,0x435f6c67,0x446c6c75,0x61747369,0x0065636e,0x00030005,0x0000000d,0x00000000,0x00030047,0x0000000b,0x00000002,0x00050048,0x0000000b,0x00000000,0x0000000b,0x00000000,0x00050048,0x0000000b,0x00000001,0x0000000b,0x00000001,0x00050048,0x0000000b,0x00000002,0x0000000b,0x00000003,0x00050048,0x0000000b,0x00000003,0x0000000b,0x00000004,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,0x00000004,0x00040015,0x00000008,0x00000020,0x00000000,0x0004002b,0x00000008,0x00000009,0x00000001,0x0004001c,0x0000000a,0x00000006,0x00000009,0x0006001e,0x0000000b,0x00000007,0x00000006,0x0000000a,0x0000000a,0x00040020,0x0000000c,0x00000003,0x0000000b,0x0004003b,0x0000000c,0x0000000d,0x00000003,0x00040015,0x0000000e,0x00000020,0x00000001,0x0004002b,0x0000000e,0x0000000f,0x00000000,0x0004002b,0x00000006,0x00000010,0x00000000,0x0004002b,0x00000006,0x00000011,0x3f800000,0x0007002c,0x00000007,0x00000012,0x00000010,0x00000010,0x00000010,0x00000011,0x00040020,0x00000013,0x00000003,0x00000007,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x00050041,0x00000013,0x00000014,0x0000000d,0x0000000f,0x0003003e,0x00000014,0x00000012,0x000100fd,0x00010038};
+const uint32_t kPassFs[] = {0x07230203,0x00010500,0x0008000b,0x00000006,0x00000000,0x00020011,0x00000001,0x0006000b,0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,0x0005000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00030010,0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x000100fd,0x00010038};
+}  // namespace
+
+bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
+    init();
+    std::vector<uint8_t> spv, js;
+    Entry es, ej;
+    bool in_pack = false;
+    {
+        std::lock_guard lock(g_mutex);
+        auto a = g_spv.find(hash), b = g_json.find(hash);
+        if (a != g_spv.end() && b != g_json.end()) {
+            es = a->second;
+            ej = b->second;
+            in_pack = true;
+        }
+    }
+    if (in_pack) {
+        if (!read_entry(es, spv) || !read_entry(ej, js) || spv.size() < 24 || spv.size() % 4) {
+            if (error) *error = "no se pudo leer el SPIR-V o su JSON";
+            return false;
+        }
+        return fill_core(hash, spv, js, t, error);
+    }
+    if (bin_get(hash, spv, js)) {  // capa 1
+        if (spv.size() >= 24 && spv.size() % 4 == 0 && fill_core(hash, spv, js, t, error)) return true;
+        return false;
+    }
+    if (compile_sidecar(hash, spv, js, error)) return fill_core(hash, spv, js, t, error);  // capa 2
+    if (error && error->empty()) *error = "no está en el paquete SPIR-V, ni en spirv.bin, ni hay GLSL";
+    return false;
+}
+
+// Capa 3. stage_code: la palabra de control+0x714 (0 VS, 4 FS en Maxwell; no verificado en NVN2). Solo VS/FS.
+bool fill_passthrough(uint64_t hash, int stage_code, nvnshader::Translated& t, std::string* error) {
+    const bool vs = stage_code == 0, fs = stage_code == 4;
+    if (!vs && !fs) {
+        if (error) *error = "etapa desconocida para el passthrough";
+        return false;
+    }
+    std::vector<uint8_t> spv, js;
+    const uint32_t* w = vs ? kPassVs : kPassFs;
+    const size_t n = vs ? sizeof kPassVs : sizeof kPassFs;
+    spv.assign(reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const uint8_t*>(w) + n);
+    const std::string j = std::string("{\"stage\":\"") + (vs ? "vs" : "ps") + "\",\"refl\":{},\"io\":{}}";
+    js.assign(j.begin(), j.end());
+    return fill_core(hash, spv, js, t, error);
 }
 
 }  // namespace nvn::spvpack

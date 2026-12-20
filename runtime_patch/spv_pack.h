@@ -22,4 +22,7 @@ size_t init();
 // (error: el motivo). Seguro entre hilos.
 bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error);
 
+// Capa 3: SPIR-V mínimo (VS: posición fija; FS: vacío) si el shader no se pudo resolver. stage_code: palabra de control+0x714.
+bool fill_passthrough(uint64_t hash, int stage_code, nvnshader::Translated& t, std::string* error);
+
 }  // namespace nvn::spvpack

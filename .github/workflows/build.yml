@@ -204,6 +204,10 @@ jobs:
         working-directory: ${{ env.PROJ }}
         run: python3 "$GITHUB_WORKSPACE/tools/p3r_patch.py" .
 
+      - name: shaderc del NDK (shader 3 en 1, compilación en el dispositivo)
+        working-directory: ${{ env.PROJ }}
+        run: bash "$GITHUB_WORKSPACE/tools/make_shaderc.sh" "$PWD/extra_libs"
+
       - name: Build APK
         working-directory: ${{ env.PROJ }}
         run: bash tools/build_apk.sh

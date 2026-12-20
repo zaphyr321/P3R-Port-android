@@ -377,6 +377,27 @@ edit("runtime/src/loader/crash.cpp", dumps, "stale-frame and BL-target dumps")
 # corrupted frame record {x29=0, x30=0x7900000000}. Dump the current task and resume after the blr (main+0x1f81e34).
 RECOVER = r"""std::atomic<int> g_recover_count{0};
 bool try_recover_bad_jump(mcontext_t& mc, siginfo_t* info) {
+    {   // objeto/vtable nulo en el bucle de tareas del RHIThread (main+0x1f81e2c..e34: ldr x8,[vtable]; ldr x8,[x8]; blr x8)
+        const uint64_t fa = reinterpret_cast<uint64_t>(info->si_addr);
+        for (const Module* m : registered_modules()) {
+            if (!m || m->name != "main" || !m->contains(m->addr(0x84a7c88))) continue;
+            const uintptr_t blr = m->addr(0x1f81e34);
+            if (*reinterpret_cast<const uint32_t*>(blr) != 0xd63f0100u) break;
+            const bool in_call = mc.pc >= blr - 8 && mc.pc <= blr && fa < 0x10000;  // lectura del vtable/función con objeto nulo
+            const bool null_fn = mc.pc == 0 && fa == 0 && mc.regs[30] == blr + 4;      // blr a puntero nulo
+            if (!in_call && !null_fn) break;
+            if (!readable(mc.sp + 0x38) || !m->contains(*reinterpret_cast<const uint64_t*>(mc.sp + 0x38))) break;
+            static std::atomic<int> nulls{0};
+            const int n = nulls.fetch_add(1);
+            if (n >= 5000) break;
+            if (n < 3 || n % 500 == 0) fprintf(stdout, "[recuperar] llamada virtual nula en RHIThread #%d (pc=%#llx addr=%#llx): se omite\n", n,
+                                               static_cast<unsigned long long>(mc.pc), static_cast<unsigned long long>(fa));
+            mc.regs[29] = mc.sp + 0x30;
+            mc.regs[30] = blr + 4;
+            mc.pc = blr + 4;
+            return true;
+        }
+    }
     if (reinterpret_cast<uint64_t>(info->si_addr) != mc.pc || (mc.pc & 0xffffffffull) != 0 || mc.regs[30] != mc.pc) return false;
     for (const Module* m : registered_modules()) {
         if (!m || m->name != "main" || !m->contains(m->addr(0x84a7c88))) continue;
@@ -679,6 +700,29 @@ HOOK = r"""    {   // P3R (NVN2): el código no es de Maxwell; si el paquete SPI
             static std::atomic<int> p3r_miss{0};
             if (++p3r_miss <= 24)
                 NVN_LOG("shader P3R %016llx (%zu bytes): %s\n", static_cast<unsigned long long>(h), out.code_size, err.c_str());
+            if (!NVN_FLAG("sin_passthrough") && out.control) {  // capa 3: SPIR-V mínimo para que la pipeline exista
+                uint32_t sw = 0;
+                memcpy(&sw, static_cast<const uint8_t*>(out.control) + 0x714, 4);
+                if (nvn::spvpack::fill_passthrough(h, static_cast<int>(sw), out.shader, &err)) {
+                    out.print = h;
+                    {
+                        std::lock_guard lock(g_prints_mutex);
+                        g_prints.insert(h);
+                    }
+                    VkShaderModuleCreateInfo pinfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    pinfo.codeSize = out.shader.spirv.size() * sizeof(uint32_t);
+                    pinfo.pCode = out.shader.spirv.data();
+                    if (vkCreateShaderModule(nvn::vk()->device, &pinfo, nullptr, &out.module) == VK_SUCCESS) {
+                        out.spirv_id = nvn::spirv_identity(out.shader);
+                        static std::atomic<int> pass_n{0};
+                        if (++pass_n <= 8) NVN_LOG("shader P3R %016llx: passthrough (etapa %u)\n", static_cast<unsigned long long>(h), sw);
+                        return true;
+                    }
+                } else {
+                    static std::atomic<int> pass_miss{0};
+                    if (++pass_miss <= 4) NVN_LOG("shader P3R %016llx: sin passthrough (%s, etapa %u)\n", static_cast<unsigned long long>(h), err.c_str(), sw);
+                }
+            }
         }
     }
 """
@@ -1296,3 +1340,7 @@ def paint_clear(s):
          '    }\n')
     return s.replace(a, b + a, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", paint_clear, "executor.cpp: prueba pintar_clear")
+
+
+# 33) Shader 3 en 1: libshaderc_shared.so (y libc++_shared.so) preparadas por el workflow en <proyecto>/extra_libs se meten en el APK.
+edit("tools/build_apk.sh", lambda s: s if "extra_libs" in s else (s.replace('(cd "$STAGE" && zip -q -r base.apk lib classes.dex)', 'if ls "$ROOT/extra_libs/"*.so >/dev/null 2>&1; then cp "$ROOT/extra_libs/"*.so "$STAGE/lib/arm64-v8a/"; fi\n(cd "$STAGE" && zip -q -r base.apk lib classes.dex)', 1) if '(cd "$STAGE" && zip -q -r base.apk lib classes.dex)' in s else None), "build_apk: extra_libs (shaderc)")
