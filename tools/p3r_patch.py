@@ -1391,3 +1391,205 @@ def prof_late(s):
     return s.replace(a, '        checked = frame_;\n        if (frame_ < 240) return;  // perfil_gpu: esperar a la UI (el archivo queda hasta entonces)\n'
                      '        const char* data = getenv("NIER_DATA");\n        const std::string file = std::string(data ? data : ".") + "/perfil_gpu";\n', 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", prof_late, "executor.cpp: perfil_gpu desde el frame 240")
+
+# 37) Controles táctiles en pantalla: tabla compartida (controles.h), dibujo en el HUD y lectura de los dedos en el loader.
+def ctl_header(root):
+    import shutil, os
+    dst = os.path.join(root, "runtime/src/controles.h")
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime_patch", "controles.h"), dst)
+    print("ok  controles.h")
+ctl_header(sys.argv[1] if len(sys.argv) > 1 else ".")
+
+def ctl_hud(s):
+    if "record_controls" in s: return s
+    a = '#include "nnsdk/host.h"\n'
+    b = '        record_notice(cmd, image, extent, bgra, now);\n        record_panel(cmd, image, extent, bgra, now);\n'
+    c = "    // El panel: cuánto asoma (0 a 1) en este instante"
+    if a not in s or b not in s or c not in s: return None
+    s = s.replace(a, a + '#include "controles.h"\n', 1)
+    s = s.replace(b, '        record_controls(cmd, image, extent, bgra);\n' + b, 1)
+    method = r'''    // Controles táctiles: botones redondos opacos (copias de un atlas en memoria), el fondo del círculo es el del recuadro.
+    void record_controls(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra) {
+        using namespace ctl;
+        constexpr uint32_t T = 160, n = kCount;  // lado máximo de una pieza; piezas: n en reposo, n pulsadas y el pomo
+        if (NVN_FLAG("sin_controles") || extent.height < 360 || ctl_failed_) return;
+        if (ctl_h_ != extent.height) {
+            if (ctl_buffers_.empty() && !create(ctl_buffers_, T, T * (2 * n + 1), 1)) return ctl_failed_ = true, void();
+            ctl_h_ = extent.height;
+            Rgba* px = reinterpret_cast<Rgba*>(ctl_buffers_[0].data);
+            for (uint32_t k = 0; k <= 2 * n; k++) {
+                const bool knob = k == 2 * n, pressed = k >= n && !knob;
+                const Btn& bt = kButtons[knob ? 0 : k % n];
+                const bool stick = bt.shape == kStickL || bt.shape == kStickR;
+                int rad = std::min(static_cast<int>(bt.r * extent.height + 0.5f), stick ? 78 : 62);
+                if (knob) rad = 30;
+                if (k < n) ctl_rad_[k] = rad;
+                const int d = 2 * rad + 2;
+                Rgba* t = px + size_t{k} * T * T;
+                const Rgba fill = knob ? Rgba{200, 200, 215, 255} : pressed ? Rgba{215, 215, 230, 255} : Rgba{44, 44, 56, 255};
+                const Rgba ink = pressed ? Rgba{20, 20, 26, 255} : Rgba{225, 225, 235, 255};
+                const Rgba edge{120, 120, 140, 255}, outside{10, 10, 12, 255};
+                const auto put = [&](int x, int y, Rgba c) {
+                    if (x < 0 || y < 0 || x >= d || y >= d) return;
+                    t[y * T + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
+                };
+                for (int y = 0; y < d; y++)
+                    for (int x = 0; x < d; x++) {
+                        const float dx = x - rad - 0.5f, dy = y - rad - 0.5f, dist = std::sqrt(dx * dx + dy * dy);
+                        put(x, y, dist > rad ? outside : dist > rad - 3 ? edge : (stick && !knob && dist < rad * 0.9f) ? Rgba{28, 28, 36, 255} : fill);
+                    }
+                if (knob || stick) continue;
+                const int c = rad, u = std::max(3, rad / 4);  // centro y unidad del dibujo
+                const auto rect = [&](int x0, int y0, int w, int h) {
+                    for (int y = y0; y < y0 + h; y++)
+                        for (int x = x0; x < x0 + w; x++) put(x, y, ink);
+                };
+                const auto tri = [&](int dirx, int diry) {  // triángulo apuntando a (dirx, diry)
+                    for (int i = -u * 2; i <= u * 2; i++)
+                        for (int j = -u * 2; j <= u * 2; j++) {
+                            const int along = i * dirx + j * diry, across = std::abs(i * diry + j * dirx);
+                            if (along >= -u && along <= u * 2 && across * 3 <= (u * 2 - along) * 2) put(c + i, c + j, ink);
+                        }
+                };
+                switch (bt.shape) {
+                    case kUp: tri(0, -1); break;
+                    case kDown: tri(0, 1); break;
+                    case kLeft: tri(-1, 0); break;
+                    case kRight: tri(1, 0); break;
+                    case kPlus: rect(c - u * 2, c - 2, u * 4, 4), rect(c - 2, c - u * 2, 4, u * 4); break;
+                    default: {
+                        const int len = static_cast<int>(strlen(bt.label)), scale = len > 1 ? 3 : (rad >= 40 ? 5 : 4);
+                        int x = c - (len * 6 * scale - scale) / 2;
+                        const int y = c - 7 * scale / 2;
+                        for (const char* ch = bt.label; *ch; ch++, x += 6 * scale) {
+                            if (*ch == '-') {
+                                rect(x, c - scale / 2, 5 * scale, scale);
+                                continue;
+                            }
+                            for (const Glyph& g : kFont)
+                                if (g.c == *ch)
+                                    for (int r = 0; r < 7; r++)
+                                        for (int b = 0; b < 5; b++)
+                                            if (g.rows[r] & (0x10 >> b)) rect(x + b * scale, y + r * scale, scale, scale);
+                        }
+                    }
+                }
+            }
+        }
+        NnsdkInput* in = nnsdk::host().input;
+        const uint64_t down = in ? in->buttons.load() : 0;
+        VkBufferImageCopy regions[2 * kCount];
+        uint32_t count = 0;
+        const auto add = [&](uint32_t tile, int rad, float cx, float cy) {
+            const int d = 2 * rad + 2;
+            const int x = static_cast<int>(cx) - d / 2, y = static_cast<int>(cy) - d / 2;
+            if (x < 0 || y < 0 || x + d > static_cast<int>(extent.width) || y + d > static_cast<int>(extent.height)) return;
+            VkBufferImageCopy& r = regions[count++];
+            r = {};
+            r.bufferOffset = VkDeviceSize{tile} * T * T * 4;
+            r.bufferRowLength = T;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageOffset = {x, y, 0};
+            r.imageExtent = {static_cast<uint32_t>(d), static_cast<uint32_t>(d), 1};
+        };
+        for (uint32_t i = 0; i < n; i++) {
+            const Btn& bt = kButtons[i];
+            const bool stick = bt.shape == kStickL || bt.shape == kStickR;
+            const int s = bt.shape == kStickR ? 1 : 0;
+            const float cx = bt.cx * extent.width, cy = bt.cy * extent.height;
+            const bool on = stick ? in && (std::abs(in->sticks[2 * s].load()) > 2000 || std::abs(in->sticks[2 * s + 1].load()) > 2000)
+                                  : (down & bt.bit) != 0;
+            add(on && !stick ? n + i : i, ctl_rad_[i], cx, cy);
+            if (stick && in) {
+                const float k = ctl_rad_[i] * 0.55f / 32767.0f;
+                add(2 * n, 30, cx + in->sticks[2 * s].load() * k, cy - in->sticks[2 * s + 1].load() * k);
+            }
+        }
+        if (count) vkCmdCopyBufferToImage(cmd, ctl_buffers_[0].buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+    }
+    std::vector<Buffer> ctl_buffers_;
+    uint32_t ctl_h_ = 0;
+    int ctl_rad_[ctl::kCount + 1] = {};
+    bool ctl_failed_ = false;
+'''
+    s = s.replace(c, method + c, 1)
+    return s
+edit("runtime/src/nnsdk/nvn/hud.cpp", ctl_hud, "hud.cpp: controles táctiles")
+
+def ctl_loader(s):
+    if "update_virtual_touch" in s: return s
+    inc = [l for l in s.split("\n") if l.startswith('#include "')]
+    a = "void publish() {\n    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons;\n"
+    b = "        const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;\n"
+    if not inc or a not in s or b not in s: return None
+    s = s.replace(inc[0], inc[0] + '\n#include "controles.h"', 1)
+    func = r'''uint64_t g_touch_buttons = 0;
+bool g_vstick[2] = {false, false};
+
+// Controles táctiles: todos los dedos a la vez, sin estado (se recalcula con cada evento). Un dedo sobre un botón lo pulsa; sobre un
+// stick (hasta 1,6 veces su radio) lo mueve. <datos>/sin_controles los apaga.
+void update_virtual_touch(AInputEvent* event, int32_t action, int width, int height);
+'''
+    s = s.replace("void publish() {", func + "void publish() {", 1)
+    s = s.replace(a, "void publish() {\n    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons | g_touch_buttons;\n", 1)
+    impl = r'''void update_virtual_touch(AInputEvent* event, int32_t action, int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (access((g_data + "/sin_controles").c_str(), F_OK) == 0) {
+        if (g_touch_buttons) g_touch_buttons = 0, publish();
+        return;
+    }
+    uint64_t mask = 0;
+    bool active[2] = {false, false};
+    float vx[2] = {0, 0}, vy[2] = {0, 0};
+    const bool end = action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL;
+    const size_t count = AMotionEvent_getPointerCount(event);
+    const size_t lifted = action == AMOTION_EVENT_ACTION_POINTER_UP
+                              ? (static_cast<uint32_t>(AMotionEvent_getAction(event)) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                    AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT
+                              : static_cast<size_t>(-1);
+    for (size_t i = 0; i < count && !end; i++) {
+        if (i == lifted) continue;
+        const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
+        for (const ctl::Btn& b : ctl::kButtons) {
+            const float cx = b.cx * static_cast<float>(width), cy = b.cy * static_cast<float>(height);
+            const float rr = std::max(b.r * static_cast<float>(height), 48.0f);
+            const float dist = std::hypot(x - cx, y - cy);
+            if (b.shape == ctl::kStickL || b.shape == ctl::kStickR) {
+                const int s = b.shape == ctl::kStickR ? 1 : 0;
+                if (dist <= rr * 1.6f && !active[s]) {
+                    active[s] = true;
+                    vx[s] = std::clamp((x - cx) / (rr * 0.8f), -1.0f, 1.0f);
+                    vy[s] = std::clamp((y - cy) / (rr * 0.8f), -1.0f, 1.0f);
+                }
+            } else if (dist <= rr) {
+                mask |= b.bit;
+            }
+        }
+    }
+    const uint64_t fresh = mask & ~g_touch_buttons;
+    g_touch_buttons = mask;
+    if (fresh) {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        g_input.latched |= fresh;
+        g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;  // un toque corto no se pierde
+    }
+    for (int s = 0; s < 2; s++) {
+        if (active[s]) {
+            g_input.sticks[2 * s] = static_cast<int32_t>(vx[s] * 32767.0f);
+            g_input.sticks[2 * s + 1] = static_cast<int32_t>(-vy[s] * 32767.0f);  // y positivo arriba
+            g_vstick[s] = true;
+        } else if (g_vstick[s]) {
+            g_input.sticks[2 * s] = 0;
+            g_input.sticks[2 * s + 1] = 0;
+            g_vstick[s] = false;
+        }
+    }
+    publish();
+}
+
+'''
+    s = s.replace("void* recorder(void*) {", impl + "void* recorder(void*) {", 1)
+    s = s.replace(b, b + "        if (app->window) update_virtual_touch(event, action, ANativeWindow_getWidth(app->window), ANativeWindow_getHeight(app->window));\n", 1)
+    return s
+edit("runtime/src/loader/android_main.cpp", ctl_loader, "android_main.cpp: controles táctiles")
