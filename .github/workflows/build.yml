@@ -204,9 +204,20 @@ jobs:
         working-directory: ${{ env.PROJ }}
         run: python3 "$GITHUB_WORKSPACE/tools/p3r_patch.py" .
 
-      - name: shaderc del NDK (shader 3 en 1, compilación en el dispositivo)
+      - name: Caché de libshaderc
+        id: shc
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJ }}/extra_libs
+          key: shaderc-v2024.4-ndk28-${{ hashFiles('tools/make_shaderc.sh') }}
+
+      - name: shaderc desde fuentes (shader 3 en 1, compilación en el dispositivo)
+        if: steps.shc.outputs.cache-hit != 'true'
+        continue-on-error: true
         working-directory: ${{ env.PROJ }}
-        run: bash "$GITHUB_WORKSPACE/tools/make_shaderc.sh" "$PWD/extra_libs"
+        run: |
+          sudo apt-get install -y -qq ninja-build > /dev/null 2>&1 || true
+          bash "$GITHUB_WORKSPACE/tools/make_shaderc.sh" "$PWD/extra_libs"
 
       - name: Build APK
         working-directory: ${{ env.PROJ }}
