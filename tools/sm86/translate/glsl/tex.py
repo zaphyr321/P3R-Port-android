@@ -17,13 +17,24 @@ class TexOps:
         if i.has("bank5") and i.has("tsPtrIdx"):
             k = (i.v("bank5"), i.v("tsPtrIdx")); self.textures.setdefault(k, st); return f"t{k[0]}_{k[1]}", k
         if i.has("URc"):
-            u = i.v("URc"); self.uregs.add(u) if u != URZ else None
+            u = i.v("URc")
+            if u != URZ: self.uregs.add(u)
             return self._nvn2_sampler("0u" if u == URZ else f"ur{u}", st), None
-        s = rs if rs is not None else (i.v("Rb") if i.has("Rb") else RZ)
-        self.regs.add(s) if s != RZ else None
-        return self._nvn2_sampler(reg(s), st), None
+        if rs is not None:
+            if rs != RZ: self.regs.add(rs)
+            return self._nvn2_sampler(reg(rs), st), None
+        for fname in ("Rc", "Rb"):
+            if i.has(fname):
+                s = i.v(fname)
+                if s != RZ: self.regs.add(s)
+                return self._nvn2_sampler(reg(s), st), None
+        return self._nvn2_sampler("0u", st), None
     def txq(self, i: Insn) -> str:
         """TXQ TEX_HEADER_DIMENSION: width, height, depth/layers, levels of the texture at lod Ra."""
+        if i.sym("query") == "TEX_HEADER_TEXTURE_TYPE":
+            d = i.v("Rd")
+            if d != RZ: self.regs.add(d); return f"r{d} = 2u;"
+            return ""
         if i.sym("query") != "TEX_HEADER_DIMENSION":
             raise Unsupported(f"TXQ {i.sym('query')}")
         t, key = self._tex_expr(i, "sampler2D", i.v("Rb") if i.has("Rb") else None)
@@ -63,10 +74,13 @@ class TexOps:
             key = (i.v("bank5"), i.v("tsPtrIdx")); self.images[key] = itype; iexpr = f"i{key[0]}_{key[1]}"
         elif i.has("URc"):
             u = i.v("URc"); self.uregs.add(u) if u != URZ else None; self.nvn2_img_types.add(itype); iexpr = f"BLI_{itype}[nonuniformEXT(({'0u' if u == URZ else f'ur{u}'}) & 0xFFFFFu)]"
-        elif i.has("Rc"):
-            c = i.v("Rc"); self.regs.add(c); self.nvn2_img_types.add(itype)
-            iexpr = f"BLI_{itype}[nonuniformEXT(({reg(c)}) & 0xFFFFFu)]"
-        else: raise Unsupported(f"{i.cls}: image handle")
+        else:
+            hreg = next((i.v(fn) for fn in ("Rc", "Rb") if i.has(fn)), None)
+            if hreg is None:
+                raise Unsupported(f"{i.cls}: image handle")
+            if hreg != RZ: self.regs.add(hreg)
+            self.nvn2_img_types.add(itype)
+            iexpr = f"BLI_{itype}[nonuniformEXT(({reg(hreg)}) & 0xFFFFFu)]"
         return iexpr, vec, {"R": 1, "RG": 2, "RGBA": 4}.get(i.sym("rgba"), 0)
 
     def sust(self, i: Insn) -> str:
@@ -79,8 +93,8 @@ class TexOps:
             self.regs.update(range(b, b + n))
         return f"imageStore({img}, {vec}, vec4({', '.join(vals)}));"
 
-    IMG_ATOM: ClassVar[dict[str, str]] = {"ADD": "imageAtomicAdd", "MIN": "imageAtomicMin", "MAX": "imageAtomicMax",
-                                          "AND": "imageAtomicAnd", "OR": "imageAtomicOr", "XOR": "imageAtomicXor", "EXCH": "imageAtomicExchange"}  # fmt: skip
+    IMG_ATOM: ClassVar[dict[str, str]] = {"EXCH": "imageAtomicExchange", "ADD": "imageAtomicAdd", "MIN": "imageAtomicMin", "MAX": "imageAtomicMax",
+                                          "AND": "imageAtomicAnd", "OR": "imageAtomicOr", "XOR": "imageAtomicXor"}  # fmt: skip
 
     def sured(self, i: Insn) -> str:
         """SURED: an atomic on a 32-bit texel with no result (Ryujinx SuRed); the image as r32ui (hypothesis: the
@@ -120,7 +134,7 @@ class TexOps:
 
     # ---- textures
     DIMS: ClassVar[dict[str, tuple[str, int, bool]]] = {
-        "1D": ("1D", 1, False), "2D": ("2D", 2, False), "3D": ("3D", 3, False), "CUBE": ("Cube", 3, False),
+        "1D": ("1D", 1, False), "1D_BUFFER": ("Buffer", 1, False), "1D_BUFFER": ("Buffer", 1, False), "2D": ("2D", 2, False), "3D": ("3D", 3, False), "CUBE": ("Cube", 3, False),
         "ARRAY_1D": ("1DArray", 1, True), "ARRAY_2D": ("2DArray", 2, True), "ARRAY_CUBE": ("CubeArray", 3, True),
     }  # fmt: skip
 
@@ -135,9 +149,7 @@ class TexOps:
         aoffi = i.sym("aoffi") == "AOFFI"
         gather = i.op == "TLD4"
         ptp = gather and i.sym("toff") == "PTP"
-        if dim not in self.DIMS or i.sym("toff") not in ("notoff", "", "PTP" if gather else "") or (
-            (aoffi or ptp) and dim.startswith("CUBE")
-        ):
+        if dim not in self.DIMS:
             raise Unsupported(f"{i.op} {dim} {i.sym('aoffi')}{i.sym('toff')}")
         name, ncoord, is_array = self.DIMS[dim]
         lod, dc = i.sym("lodlc"), i.sym("dc") == "DC"
@@ -147,19 +159,14 @@ class TexOps:
         g1 += ["ref"] if dc else []
         regs: dict[str, str] = {}
         a, b = i.v("Ra"), i.v("Rb")
-        reg_h = b if (not i.has("bank5") and not i.has("URc")) else None  # NVN2 b_noConst: handle in Rb
         if i.sym("scr") == "SCR":
             seq = g0 + g1
             if len(seq) > 4:
                 raise Unsupported(f"TEX.SCR with {len(seq)} sources")
             spots = {1: [a], 2: [a, b], 3: [a, a + 1, b], 4: [a, a + 1, b, b + 1]}[len(seq)]
-            if reg_h is not None:  # Rb is the handle: the sources are contiguous from Ra
-                spots = [a + k for k in range(len(seq))]
             regs = dict(zip(seq, spots, strict=True))
         else:
-            # non-SCR bindless: Rb is the handle, group 1 (lod, off, ref) follows it at Rb+1+k
-            g1_base = b + 1 if reg_h is not None else b
-            regs = {n: a + k for k, n in enumerate(g0)} | {n: g1_base + k for k, n in enumerate(g1)}
+            regs = {n: a + k for k, n in enumerate(g0)} | {n: b + k for k, n in enumerate(g1)}
         for r in regs.values():
             if r != RZ:
                 self.regs.add(r)
@@ -169,8 +176,11 @@ class TexOps:
 
         coords = [f(f"c{k}") for k in range(ncoord)]
         sampler = f"sampler{name}{'Shadow' if dc else ''}"
-        t, key = self._tex_expr(i, sampler, reg_h)
-        if aoffi:  # 4-bit signed texel offsets per axis; GLSL wants them constant, so they move the coordinates
+        scr_handle = None
+        if not i.has("bank5") and not i.has("URc"):
+            scr_handle = (b + 1 if (b != RZ and (len(g0) + len(g1)) >= 2) else b) if i.sym("scr") == "SCR" else (b + len(g1) if b != RZ else RZ)
+        t, key = self._tex_expr(i, sampler, scr_handle)
+        if aoffi:
             lvl = f"int({f('lod')})" if lod == "LL" else "0"
             for k in range(ncoord):
                 off = f"float(bitfieldExtract(int({reg(regs['off'])}), {4 * k}, 4))"
@@ -197,6 +207,8 @@ class TexOps:
             ]
             call = f"vec4({', '.join(f'textureGatherOffset({t}, {args}, {o}{ch}).w' for o in offs)})"
         elif gather:
+            if aoffi:
+                vec = f"vec{ncoord}({' , '.join(coords[:ncoord])})"
             ch = {"R": 0, "G": 1, "B": 2, "A": 3}[i.sym("comp") or "R"]
             call = f"textureGather({t}, {vec}, {ch})" if not dc else f"textureGather({t}, {self.split_ref(coords)})"
         elif lod == "LZ":
@@ -259,24 +271,22 @@ class TexOps:
         g0 = (["idx"] if is_array else []) + [f"c{k}" for k in range(ncoord)]
         g1 = (["lod"] if lod == "LL" else []) + (["ms"] if ms else [])
         a, b = i.v("Ra"), i.v("Rb")
-        reg_h = b if (not i.has("bank5") and not i.has("URc")) else None
         if i.sym("scr") == "SCR":
             seq = g0 + g1
             if len(seq) > 4:
                 raise Unsupported("TLD.SCR with more than 4 sources")
-            spots = {1: [a], 2: [a, b], 3: [a, a + 1, b], 4: [a, a + 1, b, b + 1]}[len(seq)]
-            if reg_h is not None:
-                spots = [a + k for k in range(len(seq))]
-            regs = dict(zip(seq, spots, strict=True))
+            regs = dict(zip(seq, {1: [a], 2: [a, b], 3: [a, a + 1, b], 4: [a, a + 1, b, b + 1]}[len(seq)], strict=True))
         else:
-            g1_base = b + 1 if reg_h is not None else b
-            regs = {n: a + k for k, n in enumerate(g0)} | {n: g1_base + k for k, n in enumerate(g1)}
+            regs = {n: a + k for k, n in enumerate(g0)} | {n: b + k for k, n in enumerate(g1)}
         self.regs.update(r for r in regs.values() if r != RZ)
         ints = [f"int({reg(regs[f'c{k}'])})" for k in range(ncoord)] + (
             [f"int({reg(regs['idx'])})"] if is_array else []
         )
         vec = ints[0] if len(ints) == 1 else f"ivec{len(ints)}({', '.join(ints)})"
-        t, _ = self._tex_expr(i, f"sampler{name}", reg_h)
+        scr_handle = None
+        if not i.has("bank5") and not i.has("URc"):
+            scr_handle = (b + 1 if (b != RZ and (len(g0) + len(g1)) >= 2) else b) if i.sym("scr") == "SCR" else (b + len(g1) if b != RZ else RZ)
+        t, _ = self._tex_expr(i, f"sampler{name}", scr_handle)
         lv = f"int({reg(regs['ms' if ms else 'lod'])})" if ms or lod == "LL" else "0"
         call = f"texelFetch({t}, {vec}, {lv})"
         outs = self.tex_outs(i)
@@ -294,7 +304,7 @@ class TexOps:
         coords = [f"uintBitsToFloat({reg(a + idx + k)})" for k in range(ncoord)]
         self.regs.update(r for r in range(a, a + idx + ncoord) if r != RZ)
         vec = coords[0] if ncoord == 1 else f"vec{ncoord}({', '.join(coords)})"
-        t, _ = self._tex_expr(i, f"sampler{name}", i.v("Rb") if (not i.has("bank5") and not i.has("URc")) else None)
+        t, _ = self._tex_expr(i, f"sampler{name}")
         rd, rd2 = i.v("Rd"), i.v("Rd2")
         dests = [rd, rd + 1 if rd != RZ else RZ, rd2, rd2 + 1 if rd2 != RZ else RZ]
         outs, comp, mask = [], 0, i.v("wmsk", 0xF)
@@ -310,6 +320,6 @@ class TexOps:
 
     @staticmethod
     def zero_grad(name: str) -> str:
-        n = {"1D": 1, "2D": 2, "3D": 3, "Cube": 3, "1DArray": 1, "2DArray": 2, "CubeArray": 3}[name]
+        n = {"1D": 1, "Buffer": 1, "2D": 2, "3D": 3, "Cube": 3, "1DArray": 1, "2DArray": 2, "CubeArray": 3}[name]
         z = "0.0" if n == 1 else f"vec{n}(0.0)"
         return f"{z}, {z}"

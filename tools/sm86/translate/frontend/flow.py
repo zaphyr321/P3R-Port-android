@@ -19,14 +19,15 @@ class Fail(Exception):
     """The program's branches do not nest."""
 
 
-def structure(stmts: list[str], branches: dict[int, tuple[int, str | None]]) -> list[str]:
+def structure(stmts: list[str], branches: dict[int, tuple[int, str | None]], switches: dict[int, tuple[str, list[int]]] | None = None) -> list[str]:
     """_structure, refused (Fail: the caller keeps the switch) unless flow_sim finds that it runs the same instructions
     as the branch graph on 4 sets of branch outcomes. When that fails, once more with the short tails copied to the
     jumps into them (_dup_tails), checked against the original graph."""
+    switches = switches or {}
     mk, nb = flow_sim.markers(stmts), flow_sim.named(branches)
     try:
-        lines = _structure(stmts, branches)
-        if not flow_sim.diff(mk, nb, _structure(mk, nb), 4):
+        lines = _structure(stmts, branches, switches)
+        if not flow_sim.diff(mk, nb, _structure(mk, nb, switches), 4, switches):
             return lines
     except Fail:
         pass
@@ -105,11 +106,12 @@ def _dup_tails(
     return s2, b2, m2, n2
 
 
-def _structure(stmts: list[str], branches: dict[int, tuple[int, str | None]]) -> list[str]:
+def _structure(stmts: list[str], branches: dict[int, tuple[int, str | None]], switches: dict[int, tuple[str, list[int]]] | None = None) -> list[str]:
     """Lines of main's body. stmts[k]: GLSL of instruction k ('' for none); branches[k] = (target index, condition or
     None when unconditional) for each BRA, a target past the end meaning the end."""
     n = len(stmts)
     branches = dict(branches)
+    switches = dict(switches or {})
     # `@P jump past the back edge; jump back` is a loop that runs while !P (ptxas leaves loops so, also with a CALL
     # that never returns: DrivePassShaderDefault 294 at 0x3d6a0)
     for k, (t, c) in sorted(branches.items()):
@@ -147,14 +149,42 @@ def _structure(stmts: list[str], branches: dict[int, tuple[int, str | None]]) ->
                 if back >= hi:
                     raise Fail
                 cond = branches[back][1]
-                if cond is None:
-                    raise Fail  # an endless loop left only by breaks
                 opened.add(i)
                 consumed.add(back)
                 put(i, "    do {")
                 run(i, back, back, depth + 1)
-                put(back + 1, f"    }} while (({cond}) && ++loops < LOOP_CAP);")
+                wcond = f"({cond}) && " if cond is not None else ""
+                put(back + 1, f"    }} while ({wcond}++loops < LOOP_CAP);")
                 i = back + 1
+                continue
+            if i in switches:
+                expr, case_idxs = switches[i]
+                valid = sorted({c for c in case_idxs if i < c <= hi})
+                if not valid or len(valid) != len(set(case_idxs)):
+                    raise Fail
+                merge = valid[-1]
+                for idx_c in range(len(valid)):
+                    c_start = valid[idx_c]
+                    c_end = valid[idx_c + 1] if idx_c + 1 < len(valid) else hi
+                    last_br = branches.get(c_end - 1)
+                    if last_br and last_br[1] is None and c_end <= last_br[0] <= hi:
+                        merge = max(merge, last_br[0])
+                if merge > hi or any(i < x < merge and x not in valid for x in targets):
+                    raise Fail
+                consumed.add(i)
+                put(i + 1, f"    switch ({expr}) {{")
+                for idx_c, c_start in enumerate(valid):
+                    c_end = valid[idx_c + 1] if idx_c + 1 < len(valid) else merge
+                    put(c_start, f"    case {c_start}u: {{")
+                    last_br = branches.get(c_end - 1)
+                    if last_br and last_br[1] is None and last_br[0] == merge:
+                        consumed.add(c_end - 1)
+                        run(c_start, c_end - 1, latch, depth + 1, outs)
+                    else:
+                        run(c_start, c_end, latch, depth + 1, outs)
+                    put(c_end, "        break; }")
+                put(merge, "    }")
+                i = merge
                 continue
             if i not in branches:
                 i += 1
@@ -163,7 +193,10 @@ def _structure(stmts: list[str], branches: dict[int, tuple[int, str | None]]) ->
             if t in outs:
                 t = hi
             if t == hi + 1 and latch == hi:
-                raise Fail  # a break out of the loop
+                consumed.add(i)
+                sets[i] = f"if ({cond}) break;" if cond else "break;"
+                i += 1
+                continue
             if t == latch:
                 t = hi  # continue: on to the loop's condition
             if t > hi and t <= n and no_loop_between(i, t):
@@ -222,9 +255,9 @@ def _structure(stmts: list[str], branches: dict[int, tuple[int, str | None]]) ->
     ends, stack = {}, []
     for k in range(n + 1):
         for x, line in enumerate(before.get(k, [])):
-            if line.startswith("    if (") or line == "    do {":
+            if line.startswith("    if (") or line == "    do {" or line.startswith("    switch (") or line.endswith(": {"):
                 stack.append((k, x))
-            elif line == "    }" or line.startswith("    } while"):
+            elif line == "    }" or line.startswith("    } while") or line == "        break; }":
                 ends[stack.pop()] = k
     out = [f"    bool {f} = false;" for f in flags]
     for k in range(n):

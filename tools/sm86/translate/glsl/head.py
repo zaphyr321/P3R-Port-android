@@ -22,7 +22,7 @@ def sampler_type(glsl_type: str) -> int:
     multisample, 0x400 shadow."""
     base = glsl_type.removeprefix("sampler").removeprefix("u").removeprefix("image")
     ms = "MS" in base
-    code = {"1D": 1, "2D": 3, "3D": 4, "Cube": 5}[base.removesuffix("Shadow").removesuffix("Array").replace("MS", "")]
+    code = {"1D": 1, "Buffer": 6, "2D": 3, "3D": 4, "Cube": 5}[base.removesuffix("Shadow").removesuffix("Array").replace("MS", "")]
     return code | (0x100 if "Array" in base else 0) | (0x200 if ms else 0) | (0x400 if base.endswith("Shadow") else 0)
 
 
@@ -47,10 +47,13 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
             head.append("#extension GL_KHR_shader_subgroup_arithmetic : require")  # fmt: skip
         head.append(WARP_FN)
     if stage == "cs":
-        # Workgroup and shared memory size from the program's control section (compute_shape). They were
-        # specialization constants that no back end set: every dispatch ran 1x1x1 groups until 31/10/2026.
         x, y, z, _ = shape or (1, 1, 1, 0)
         head += [f"layout(local_size_x = {x}, local_size_y = {y}, local_size_z = {z}) in;"]
+    elif stage == "gs":
+        in_prim = {0: "points", 1: "lines", 2: "lines_adjacency", 3: "triangles", 4: "triangles_adjacency"}.get((b.sph.words[3] >> 24) & 0xF if b.sph else 3, "triangles")
+        out_prim = {1: "points", 2: "line_strip", 3: "triangle_strip"}.get((b.sph.words[3] >> 16) & 0xF if b.sph else 3, "triangle_strip")
+        max_verts = max(1, min(1024, (b.sph.words[4] & 0xFFFF) if b.sph else 32))
+        head += [f"layout({in_prim}) in;", f"layout({out_prim}, max_vertices = {max_verts}) out;"]
     if b.uses_shared:
         words = (shape[3] + 3) // 4 if shape and shape[3] else 16384
         head += [f"const uint SMEM_WORDS = {words}u;", "shared uint smem[SMEM_WORDS];"]
@@ -138,10 +141,8 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
                                "handle": idx, "array": 1, "separate": False, "flags": 4})  # fmt: skip
         nb += 1
     for _v in sorted({x.removeprefix("sampler").removesuffix("Shadow") for x in getattr(b, "nvn2_tex_types", set())}): head.append(f"layout(set = 2, binding = { {'1D':0,'2D':1,'3D':2,'Cube':3,'1DArray':4,'2DArray':5,'CubeArray':6,'2DMS':7,'2DMSArray':8}.get(_v,1) }) uniform texture{_v} BLT{_v}[];")
-    if getattr(b, "nvn2_tex_types", None): head.append("layout(set = 2, binding = 15) uniform sampler BLS[];"); refl["nvn2_bindless"] = True
-    _IB = {"image1D": 0, "image2D": 1, "image3D": 2, "imageCube": 3, "image1DArray": 4, "image2DArray": 5, "imageCubeArray": 6, "image2DMS": 7, "image2DMSArray": 8, "imageBuffer": 9,
-           "uimage1D": 10, "uimage2D": 11, "uimage3D": 12, "uimage2DArray": 13, "uimageBuffer": 14}  # set 3: un binding por tipo (los buffer son texel buffers)
-    for _it in sorted(getattr(b, "nvn2_img_types", set())): head.append(f"layout({'r32ui, ' if _it.startswith('uimage') else ''}set = 3, binding = {_IB.get(_it, 15)}) uniform {_it} BLI_{_it}[];")
+    if getattr(b, "nvn2_tex_types", None): head.append("layout(set = 2, binding = 15) uniform sampler BLS[];"); b.reflection["nvn2_bindless"] = True
+    for _it in sorted(getattr(b, "nvn2_img_types", set())): head.append(f"layout({'r32ui, ' if _it.startswith('uimage') else ''}set = 3, binding = 0) uniform {_it} BLI_{_it}[];")
     for bank, idx in sorted(b.txq_tex):
         n = {"sampler1D": 1, "sampler2D": 2, "sampler3D": 3, "samplerCube": 2, "sampler2DArray": 3,
              "samplerCubeArray": 3, "sampler1DArray": 2}.get(b.textures[(bank, idx)].replace("Shadow", ""), 2)  # fmt: skip

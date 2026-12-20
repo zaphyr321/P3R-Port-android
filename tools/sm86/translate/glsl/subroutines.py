@@ -58,7 +58,8 @@ def calls(insns: list[Insn]) -> dict[int, tuple[int, int]] | None:
                 dest = index.get(_branch_target(insns[k]))
                 if dest is None or not k < dest <= r:
                     return None
-        if insns[c - 1].cls != "mov__RI" or not _plain(insns[c - 1]):
+        mov_k = next((k for k in range(c - 1, max(-1, c - 9), -1) if insns[k].cls == "mov__RI" and _plain(insns[k])), None)
+        if mov_k is None:
             return None
         out[c] = (t, r)
     bodies = {(t, r) for t, r in out.values()}
@@ -79,7 +80,8 @@ def returns(insns: list[Insn], stmts: list[str], inline: dict[int, tuple[int, in
     CALL's pc + 16. stmts: the translation of each instruction, whose `rN = ` are the writes."""
     index = {i.pc: k for k, i in enumerate(insns)}
     for c, (t, r) in inline.items():
-        ret, call, set_back = insns[r], insns[c], insns[c - 1]
+        ret, call = insns[r], insns[c]
+        set_back = next((insns[k] for k in range(c - 1, max(-1, c - 9), -1) if insns[k].cls == 'mov__RI' and _plain(insns[k])), insns[c - 1])
         joins = {t} | {index[_branch_target(insns[k])] for k in range(t, r) if insns[k].op == "BRA"}
         reg = ret.v("Ra")
         last = next((k for k in range(r - 1, t - 1, -1) if _writes(stmts[k], reg)), None)

@@ -51,7 +51,9 @@ def one(args):
     try:
         sph, insns = _dec.program(code, stage)
         shape = glsl.compute_shape(ctrl) if stage == "cs" else None
-        text, refl = glsl.translate_gs(insns) if stage == "gs" else glsl.translate(sph, insns, stage, shape, b"")
+        c1f = cf.with_suffix(".c1")  # constantes propias del programa (tabla de saltos de BRX), si existen
+        c1 = c1f.read_bytes() if c1f.exists() else b""
+        text, refl = glsl.translate(sph, insns, stage, shape, c1)
     except glsl.Unsupported as e:
         return cf.stem, "Unsupported", str(e)[:140]
     except Exception as e:  # noqa: BLE001

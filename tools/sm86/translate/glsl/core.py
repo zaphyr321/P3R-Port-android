@@ -84,6 +84,7 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             set()
         )  # registers the current instruction gave a fold state  # register -> the c[0] offset of the storage buffer its address is in
         self.textures: dict[tuple[int, int], str] = {}
+        self.reflection: dict = {}
         self.nvn2_tex_types: set[str] = set()
         self.nvn2_img_types: set[str] = set()
         self.uses_raw_ptr = False  # (handle bank, handle index) -> GLSL sampler type
@@ -218,10 +219,6 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return self.dst_f(i, f"({pred(i.v('Pp'), i.v('Pp@not'))} ? {self.src_f(i, 'a')} : {self.src_f(i, 'b')})")
         if op in ("FSETP", "ISETP", "UISETP"):
             return self.setp(i)
-        if op == "UPRMT":  # de la versión "lite" del usuario: mismo prmt que PRMT
-            return self.prmt(i)
-        if op == "PIXLD":  # consulta de píxel (cobertura, etc.): 0
-            return self.dst(i, "0u")
         if op in ("F2FP", "R2UR", "I2F", "UP2UR", "P2R", "TXQ", "FLO", "SGXT", "IABS", "UBREV", "PRMT", "UFLO",
                   "R2P", "ULEA", "USEL", "UPLOP3", "SUST", "SULD", "SURED", "SUATOM"):  # fmt: skip
             return getattr(self, op.lower())(i)
@@ -243,8 +240,6 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return self.s2r(i)
         if op in ("LDS", "STS"):
             return self.shared_mem(i)
-        if op == "ATOMS":
-            return self.atoms(i)
         if op in ("LDL", "STL"):
             return self.local_mem(i)
         if op == "BAR":
@@ -281,6 +276,14 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return getattr(self, op.lower())(i)
         if op in ("ATOMG", "RED"):
             return self.atom_global(i)
+        if op in ("ATOMS", "ATOM"):
+            return self.atom_shared(i)
+        if op == "UPRMT":
+            return self.prmt(i)
+        if op == "PIXLD":
+            return self.dst(i, "0u")
+        if op == "_SKIP_ATOMG":
+            return self.atom_global(i)
         if op == "UPOPC":
             return self.dst(i, f"uint(bitCount({self.src_u(i, 'b')}))")
         if op in ("HADD2", "HSETP2", "MATCH", "POPC", "REDUX"):
@@ -293,8 +296,26 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return self.task_isbe(i)
         if op in ("ISBEWR", "ISBERD") and self.mesh:
             return self.mesh_isbe(i)
+        if op == "ISBERD": return f"r{i.v('Rd')} = 0u;" if i.has("Rd") and i.v("Rd") != RZ else ""
+        if op == "BMOV": return ""
+        if op == "LEPC":
+            d = i.v("Rd")
+            if d != RZ:
+                self.regs.update((d, d + 1))
+                return f"r{d} = {(i.pc + 16) & 0xFFFFFFFF:#x}u; r{d + 1} = 0u;"
+            return ""
+        if op == "LEPC":
+            d = i.v("Rd")
+            if d != RZ:
+                self.regs.update((d, d + 1))
+                return f"r{d} = {(i.pc + 16) & 0xFFFFFFFF:#x}u; r{d + 1} = 0u;"
+            return ""
         if op == "EXIT":
             return self.exit(i)
+        if op in ("OUT", "EMIT"):
+            return "EmitVertex();"
+        if op == "CUT":
+            return "EndPrimitive();"
         raise Unsupported(i.cls)
 
 
@@ -381,7 +402,7 @@ def translate(
 ) -> tuple[str, dict]:
     """shape: compute_shape() of a compute program; without it the workgroup is 1x1x1 (a census without controls).
     c1: the program's own constants (extract.py <sha1>.c1), where a BRX's jump table is."""
-    if stage not in ("ps", "vs", "cs", "tes?"):
+    if stage not in ("ps", "vs", "cs", "gs", "tes?"):
         raise Unsupported(f"stage {stage}")
     b = Builder(sph, stage)
     insns = inline_single_call(insns)
@@ -419,9 +440,10 @@ def translate(
     # Subroutines called from several places: a copy in each call in the structured form (glsl/subroutines.py)
     inline = subroutines.calls(insns) or {}
     rets = {r for _, r in inline.values()}
+    brx_map = brx_targets(insns, c1) if any(i.op in ("BRX", "BRXU") for i in insns) else set()
+    switches: dict[int, tuple[str, list[int]]] = {}
     structurable = not any(
-        i.op in ("BRX", "BRXU")
-        or (i.op == "RET" and k not in rets)
+        (i.op == "RET" and k not in rets)
         or (i.op == "CALL" and not call_jumps and k not in inline)
         for k, i in enumerate(insns)
     )
@@ -460,7 +482,14 @@ def translate(
                 b.regs.add(i.v("Ra"))
                 base = reg(i.v("Ra"))
             off = i.sv("UR_offset" if i.op == "BRXU" else "Ra_offset")
-            stmt = f"{{ pc = {base} + {(i.pc + 16 + 4 * off) & 0xFFFFFFFF}u; continue; }}"
+            disp = (i.pc + 16 + 4 * off) & 0xFFFFFFFF
+            stmt = f"{{ pc = {base} + {disp}u; continue; }}"
+            cand_pcs = sorted(p for p in (brx_map if len(brx_map) < len(insns) else targets) if p > i.pc and p in index)
+            if cand_pcs and len(cand_pcs) < len(insns):
+                pc_to_idx = " : ".join(f"(({base} + {disp}u) == {p}u ? {index[p]}u" for p in cand_pcs) + f" : {index[cand_pcs[0]]}u" + (")" * len(cand_pcs))
+                switches[len(stmts)] = (pc_to_idx, [index[p] for p in cand_pcs])
+            else:
+                structurable = False
         elif i.op == "BRA":
             b.fold.clear()
             target = i.pc + 16 + 4 * i.sv("sImm")
@@ -497,16 +526,16 @@ def translate(
             elif i.v("UPg", PT) != PT or i.v("UPg@not", 0):
                 stmt = f"if ({pred(i.v('UPg'), i.v('UPg@not'), True)}) {{ {stmt} }}"
             body.append(f"        {stmt}")
-        stmts.append(stmt if i.op not in ("BRA", "CALL") or len(stmts) not in branches else "")
+        stmts.append(stmt if (i.op not in ("BRA", "CALL") or len(stmts) not in branches) and len(stmts) not in switches else "")
     structured = None
     if structurable and inline:
         if subroutines.returns(insns, stmts, inline):
             stmts, branches = subroutines.splice(stmts, branches, inline)
         else:
             structurable = False  # a RET that may go elsewhere: only the switch follows it
-    if structurable and branches:
+    if structurable and (branches or switches):
         try:
-            structured = flow.structure(stmts, branches)
+            structured = flow.structure(stmts, branches, switches)
         except flow.Fail:
             pass
     elif structurable:

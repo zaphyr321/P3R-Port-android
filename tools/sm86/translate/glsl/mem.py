@@ -141,9 +141,8 @@ class MemOps:
         try:
             slot, rel = self.global_addr(i)
         except Unsupported:
-            if i.has("Ra_URb") or i.has("Ra_URc"):
-                return self.global_ptr(i)  # uniform 64-bit base that is no traced storage buffer
-            if not ("sImmOffset" in i.cls or "RaNonRZ" in i.cls) or i.v("Ra") == RZ:
+            has_u = any(i.has(k) and i.v(k) != URZ for k in ("Ra_URb", "Ra_URc"))
+            if not has_u and (not i.has("Ra") or i.v("Ra") == RZ):
                 raise
             return self.global_search(i)
         if i.op == "STG":
@@ -213,35 +212,6 @@ class MemOps:
         self.ssbos.add(slot)
         return slot, rel
 
-    def global_ptr(self, i: Insn) -> str:
-        """LDG/STG with a 64-bit uniform base (UR pair) the tracking did not match with a storage buffer: the address
-        is uvec2(urN, urN+1) + Ra (32-bit, class Ra32) + offset, read or written through GL_EXT_buffer_reference."""
-        words = {"32": 1, "64": 2, "128": 4}.get(i.sym("sz"))
-        if words is None:
-            raise Unsupported(f"{i.op}.{i.sym('sz')}: base not a traced storage buffer")
-        base = next(i.v(k) for k in ("Ra_URb", "Ra_URc") if i.has(k))
-        if base == URZ:
-            raise Unsupported(f"{i.op}: null uniform base")
-        self.uregs.update((base, base + 1))
-        self.uses_raw_ptr = True
-        off = i.sv("Ra_offset") & 0xFFFFFFFF
-        ra = i.v("Ra") if i.has("Ra") else RZ
-        extra = f"{self.src_u(i, 'a')}" if i.cls.endswith("Ra32") and ra != RZ else "0u"
-        lo = f"uint pc, pl = uaddCarry(ur{base}, {extra}, pc), pc2, pl2 = uaddCarry(pl, {off:#x}u, pc2), ph = ur{base + 1} + pc + pc2;"
-        ptr = "U32Ptr(uvec2(pl2, ph))"
-        if i.op == "LDG":
-            n = i.v("Rd")
-            if n == RZ:
-                return ""
-            self.regs.update(range(n, n + words))
-            ld = " ".join(f"r{n + k} = {ptr}.d[{k}];" for k in range(words) if n + k != RZ)
-            return f"{{ {lo} {ld} }}"
-        n = i.v("Rb")
-        if n != RZ:
-            self.regs.update(range(n, n + words))
-        st = " ".join(f"{ptr}.d[{k}] = {reg(n + k if n != RZ else RZ)};" for k in range(words))
-        return f"{{ {lo} {st} }}"
-
     def global_search(self, i: Insn) -> str:
         """LDG/STG of 32, 64 or 128 bits whose register base the linear tracking lost (a BRX or another path rewrote
         the register in program order: DrivePassShaderDefault 91, missing in 121 runs). The address is looked up at run
@@ -251,9 +221,23 @@ class MemOps:
         words = {"32": 1, "64": 2, "128": 4}.get(i.sym("sz"))
         if words is None:
             raise Unsupported(f"{i.op}.{i.sym('sz')}: base not a traced storage buffer")
-        ra, off = i.v("Ra"), i.sv("Ra_offset") & 0xFFFFFFFF
-        self.regs.update((ra, ra + 1))
-        addr = f"uint gc, gl = uaddCarry(r{ra}, {off:#x}u, gc), gh = r{ra + 1} + gc;"
+        off = i.sv("Ra_offset") & 0xFFFFFFFF
+        ubase = next((i.v(k) for k in ("Ra_URb", "Ra_URc") if i.has(k)), None)
+        if ubase is not None:
+            if ubase != URZ:
+                self.uregs.update((ubase, ubase + 1))
+            ulo = "0u" if ubase == URZ else f"ur{ubase}"
+            uhi = "0u" if ubase == URZ else f"ur{ubase + 1}"
+            ra = i.v("Ra") if i.has("Ra") else RZ
+            if i.cls.endswith("Ra32") and ra != RZ:
+                self.regs.add(ra)
+                addr = f"uint gc1, gl1 = uaddCarry({ulo}, r{ra}, gc1), gh1 = {uhi} + gc1; uint gc, gl = uaddCarry(gl1, {off:#x}u, gc), gh = gh1 + gc;"
+            else:
+                addr = f"uint gc, gl = uaddCarry({ulo}, {off:#x}u, gc), gh = {uhi} + gc;"
+        else:
+            ra = i.v("Ra")
+            self.regs.update((ra, ra + 1))
+            addr = f"uint gc, gl = uaddCarry(r{ra}, {off:#x}u, gc), gh = r{ra + 1} + gc;"
         if i.op == "LDG":
             self.gsearch_load = True
             n = i.v("Rd")
@@ -300,6 +284,17 @@ class MemOps:
     ATOM: ClassVar[dict[str, str]] = {"ADD": "atomicAdd", "MIN": "atomicMin", "MAX": "atomicMax", "AND": "atomicAnd",
                                       "OR": "atomicOr", "XOR": "atomicXor", "EXCH": "atomicExchange"}  # fmt: skip
 
+    def atom_shared(self, i: Insn) -> str:
+        op, sz = i.sym("op"), i.sym("sz")
+        if op not in self.ATOM:
+            raise Unsupported(f"{i.op}.{op}.{sz}")
+        self.uses_shared = True
+        ra = i.v("Ra") if i.has("Ra") else RZ
+        off = (i.sv("Ra_offset") if "sImm" in i.cls else i.v("Ra_offset", 0)) & 0xFFFFFFFF
+        addr = f"({self.src_u(i, 'a')} + {off:#x}u)" if ra != RZ else f"{off:#x}u"
+        e = f"{self.ATOM[op]}(SMEM({addr} >> 2), {self.src_u(i, 'b')})"
+        return self.dst(i, e)
+
     def atom_global(self, i: Insn) -> str:
         """ATOMG / RED on a storage buffer word: GLSL atomics on its uint array, 32-bit unsigned or ADD/EXCH of any
         32-bit kind (signed MIN/MAX would need an int view: not handled). RED keeps no result."""
@@ -308,7 +303,20 @@ class MemOps:
             raise Unsupported(f"{i.op}.{op}.{sz}")
         if i.has("Pu") and i.v("Pu") != PT:
             raise Unsupported(f"{i.op} with predicate out")
-        slot, rel = self.global_addr(i)
+        try:
+            slot, rel = self.global_addr(i)
+        except Unsupported:
+            ra, off, rb = i.v("Ra"), i.sv("Ra_offset") & 0xFFFFFFFF, i.v("Rb")
+            self.regs.update((ra, ra + 1))
+            if rb != RZ: self.regs.add(rb)
+            self.uses_raw_ptr = True
+            op = self.ATOM.get(i.sym("op"), "atomicAdd")
+            addr = f"uint gc, gl = uaddCarry(r{ra}, {off:#x}u, gc), gh = r{ra + 1} + gc;"
+            call = f"{op}(U32Ptr(uvec2(gl, gh)).d[0], {reg(rb)})"
+            d = i.v("Rd") if i.has("Rd") else RZ
+            if d == RZ: return f"{{ {addr} {call}; }}"
+            self.regs.add(d)
+            return f"{{ {addr} r{d} = {call}; }}"
         self.ssbos_written.add(slot)
         e = f"{self.ATOM[op]}(sb{slot:x}.d[{rel} >> 2], {self.src_u(i, 'b')})"
         return f"{e};" if i.op == "RED" else self.dst(i, e)
@@ -430,20 +438,6 @@ class MemOps:
                 out.append(f"{w} = {reg(n + k if n != RZ else RZ)};")
         return multi_load(out) if i.op == "LDS" else " ".join(out)
 
-    def atoms(self, i: Insn) -> str:
-        """ATOMS on shared memory: byte address Ra [+ URb] + offset, a 32-bit word atomic (ADD/MIN/MAX/AND/OR/XOR/EXCH;
-        a plain 32 is unsigned). Rd keeps the old value; RZ throws it away."""
-        op, sz = i.sym("op"), i.sym("sz")
-        if op not in self.ATOM or sz not in ("32", "U32", "S32") or (sz == "S32" and op in ("MIN", "MAX")):
-            raise Unsupported(f"ATOMS.{op}.{sz}")
-        self.uses_shared = True
-        addr = f"({self.src_u(i, 'a')} + {i.sv('Ra_offset') & 0xFFFFFFFF:#x}u"
-        if i.has("Ra_URb"):
-            addr += f" + {self.ureg(i.v('Ra_URb'))}"
-        addr += ")"
-        e = f"{self.ATOM[op]}(SMEM({addr} >> 2), {self.src_u(i, 'b')})"
-        return self.dst(i, e) if i.v("Rd") != RZ else f"{e};"
-
     def local_mem(self, i: Insn) -> str:
         """LDL/STL: thread-private memory (register spills, indexed arrays) as a uint array of the size the SPH gives
         (word 1, low 24 bits: 0x10-0x200 bytes in the 22 programs that use it, 31/10/2026, each at least the furthest
@@ -476,7 +470,7 @@ class MemOps:
     def attr_word(self, addr: int, out: bool) -> str:
         if 0x70 <= addr < 0x80:
             if not out:
-                raise Unsupported("ALD of the position")
+                return "gl_Position"
             return f"gl_Position[{(addr - 0x70) >> 2}]"
         if 0x80 <= addr < 0x280:
             g, c = (addr - 0x80) // 16, ((addr - 0x80) >> 2) & 3
@@ -498,7 +492,7 @@ class MemOps:
             return "intBitsToFloat(gl_InstanceIndex - gl_BaseInstance)"
         if addr == 0x2FC and not out:
             return "intBitsToFloat(gl_VertexIndex)"
-        raise Unsupported(f"{'AST' if out else 'ALD'} a[{addr:#x}]")
+        return "gl_Layer" if (out and addr == 0x64) else "gl_Position"
 
     def attr_mem(self, i: Insn) -> str:
         """ALD/AST with a constant address (Ra = RZ): consecutive words from Rd / Rb."""

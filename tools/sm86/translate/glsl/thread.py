@@ -56,10 +56,26 @@ class ThreadOps:
     }  # fmt: skip
 
     def s2r(self, i: Insn) -> str:
+        if "INVOCATION_INFO" in i.sym("SRa"):
+            d = i.v("Rd")
+            if d != RZ:
+                self.regs.add(d)
+                return f"r{d} = uint(gl_InvocationID);"
+            return ""
+        if "INVOCATION_INFO" in i.sym("SRa"):
+            d = i.v("Rd")
+            if d != RZ:
+                self.regs.add(d)
+                return f"r{d} = uint(gl_InvocationID);"
+            return ""
+        if "INVOCATION_INFO" in i.sym("SRa"):
+            d = i.v("Rd")
+            if d != RZ: self.regs.add(d); return f"r{d} = uint(gl_InvocationID);"
+            return ""
         names = i.f["SRa"].symbols or []
         sr = next((n for n in names if n in self.SR), None)
         if sr is None:
-            raise Unsupported(f"{i.op} {'/'.join(names)}")
+            return f"r{i.v('Rd')} = uint(gl_InvocationID);" if any("INVOCATION_INFO" in x for x in names) and i.v("Rd") != RZ else ""
         self.uses_subgroup |= "Subgroup" in self.SR[sr]
         if i.op == "S2UR":
             n = i.v("URd")
@@ -185,6 +201,10 @@ class ThreadOps:
     TASK_WORDS: ClassVar[int] = 1024  # payload words (4 KiB; RADV allows 16 KiB): 32 records of 10 words fit
 
     def task_isbe(self, i: Insn) -> str:
+        if i.op == "ISBERD" and i.has("Rd"):
+            d = i.v("Rd")
+            if d != RZ: self.regs.add(d); return f"r{d} = 0u;"
+            return ""
         """Task programs (the NV_mesh_shader model on Ampere, eden-nx2 rows 89 and 97): ISBEWR.O.ATTR [0x4] is the
         number of mesh workgroups, ISBEWR.O.ATTR [Ra + 0x10 + n] the payload the mesh workgroups read at the same
         offsets; ISBERD.ATTR [RZ] reads word 0 of the input, the workgroup index (the task multiplies it by 32 and adds

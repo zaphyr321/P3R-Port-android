@@ -83,10 +83,16 @@ def markers(stmts: list[str]) -> list[str]:
     return out
 
 
-def run_original(stmts: list[str], branches: dict, seed: int) -> list[int]:
-    r, i, n, steps = Run(seed), 0, len(stmts), 0
+def run_original(stmts: list[str], branches: dict, seed: int, switches: dict | None = None) -> list[int]:
+    r, i, n, steps, switches = Run(seed), 0, len(stmts), 0, switches or {}
     while 0 <= i < n and not r.done and steps < STEPS:
         steps += 1
+        if i in switches:
+            _, cands = switches[i]
+            pick = hashlib.blake2b(f"{seed}:SW{i}:{r.occ.get(f'SW{i}', 0)}".encode(), digest_size=2).digest()
+            r.occ[f'SW{i}'] = r.occ.get(f'SW{i}', 0) + 1
+            i = cands[int.from_bytes(pick, 'little') % len(cands)]
+            continue
         if i in branches:
             t, c = branches[i]
             i = t if c is None or r.ask(c) else i + 1
@@ -117,6 +123,21 @@ def parse(lines: list[str]):
                 end = lines[pos].strip()
                 pos += 1
                 out.append(("do", body, re.match(r"\} while \(\((.*)\) && \+\+loops < LOOP_CAP\);", end).group(1)))
+            elif s.startswith("switch (") and s.endswith(") {"):
+                sw_id = len(out)
+                cases = {}
+                while pos < len(lines) and lines[pos].strip() != "}":
+                    cs = lines[pos].strip()
+                    m_c = re.match(r"case (\d+)u: \{", cs)
+                    if m_c:
+                        pos += 1
+                        c_body = block(("break; }",))
+                        pos += 1
+                        cases[int(m_c.group(1))] = c_body
+                    else:
+                        pos += 1
+                pos += 1
+                out.append(("switch", sw_id, cases))
             elif s.startswith("if (!(") and s.endswith(") {"):
                 cond = s[len("if (!(") : -len(")) {")]
                 then = block(("} else {", "}"))
@@ -133,6 +154,13 @@ def parse(lines: list[str]):
                 m = re.fullmatch(r"if \(!\((.*?)\)\) \{ (.*) \}", s)
                 if m:
                     guard, s = m.group(1).split(" || "), m.group(2)
+                if s == "break;":
+                    out.append(("break", "true", guard))
+                    continue
+                mb = re.fullmatch(r"if \((.*)\) break;", s)
+                if mb:
+                    out.append(("break", mb.group(1), guard))
+                    continue
                 m = re.fullmatch(r"(g\d+) = (.*);", s)
                 if m:
                     out.append(("set", m.group(1), m.group(2), guard))
@@ -144,15 +172,15 @@ def parse(lines: list[str]):
 
 
 def run_structured(tree, seed: int) -> list[int]:
-    r, flags, steps = Run(seed), {}, [0]
+    r, flags, steps, broke = Run(seed), {}, [0], [False]
 
     def ex(nodes) -> None:
         for node in nodes:
-            if r.done or steps[0] >= STEPS:
+            if r.done or broke[0] or steps[0] >= STEPS:
                 return
             steps[0] += 1
             kind = node[0]
-            if kind in ("stmt", "set") and node[-1] and any(flags.get(g, False) for g in node[-1]):
+            if kind in ("stmt", "set", "break") and node[-1] and any(flags.get(g, False) for g in node[-1]):
                 continue
             if kind == "stmt":
                 r.stmt(node[1])
@@ -163,9 +191,17 @@ def run_structured(tree, seed: int) -> list[int]:
                     flags[g] = False
             elif kind == "if":
                 ex(node[3] if r.cond(node[1], flags) else node[2])
+            elif kind == "switch":
+                cands = sorted(node[2].keys())
+                pick = hashlib.blake2b(f"{seed}:SW{node[1]}:{r.occ.get(f'SW{node[1]}', 0)}".encode(), digest_size=2).digest()
+                r.occ[f'SW{node[1]}'] = r.occ.get(f'SW{node[1]}', 0) + 1
+                ex(node[2][cands[int.from_bytes(pick, 'little') % len(cands)]])
             elif kind == "do":
                 while True:
                     ex(node[1])
+                    if broke[0]:
+                        broke[0] = False
+                        break
                     if r.done or steps[0] >= STEPS or not r.cond(node[2], flags):
                         break
 
@@ -178,11 +214,11 @@ def named(branches: dict) -> dict:
     return {k: (t, None if c is None else f"C{k}") for k, (t, c) in branches.items()}
 
 
-def diff(mk: list[str], nb: dict, lines: list[str], seeds: int) -> str | None:
+def diff(mk: list[str], nb: dict, lines: list[str], seeds: int, switches: dict | None = None) -> str | None:
     """None when the structured lines run the same instructions as the branch graph for every seed."""
     tree = parse(lines)
     for seed in range(seeds):
-        a, b = run_original(mk, nb, seed), run_structured(tree, seed)
+        a, b = run_original(mk, nb, seed, switches), run_structured(tree, seed)
         if a != b:
             at = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
             return f"seed {seed} at step {at}: original {a[at:at + 4]} structured {b[at:at + 4]}"
