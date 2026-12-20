@@ -3,10 +3,18 @@
 # sin ella el juego sigue (la capa 2 del shader 3 en 1 queda desactivada).
 set -u
 OUT="${1:-extra_libs}"
-NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-}/ndk/28.2.13676358}"
+# el workflow instala el NDK 28.2; ANDROID_NDK_HOME puede apuntar a otro (27.x) sin shaderc
+NDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/28.2.13676358"
+[ -d "$NDK" ] || NDK="${ANDROID_NDK_HOME:-}"
 D="$NDK/sources/third_party/shaderc/libs/c++_shared/arm64-v8a"
 mkdir -p "$OUT"
 echo "NDK: $NDK"; ls "$D" 2>&1 | head
+if [ ! -d "$D" ]; then
+  echo "buscando shaderc en los NDK instalados:"
+  find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -iname 'libshaderc*' 2>/dev/null | head
+  F=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/28.2.13676358" -name 'libshaderc.a' -path '*arm64-v8a*' 2>/dev/null | head -1)
+  [ -n "$F" ] && D=$(dirname "$F")
+fi
 if [ -f "$D/libshaderc_shared.so" ]; then
   cp "$D/libshaderc_shared.so" "$OUT/"
 elif [ -f "$D/libshaderc.a" ]; then
