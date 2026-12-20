@@ -1344,3 +1344,13 @@ edit("runtime/src/nnsdk/nvn/executor.cpp", paint_clear, "executor.cpp: prueba pi
 
 # 33) Shader 3 en 1: libshaderc_shared.so (y libc++_shared.so) preparadas por el workflow en <proyecto>/extra_libs se meten en el APK.
 edit("tools/build_apk.sh", lambda s: s if "extra_libs" in s else (s.replace('(cd "$STAGE" && zip -q -r base.apk lib classes.dex)', 'if ls "$ROOT/extra_libs/"*.so >/dev/null 2>&1; then cp "$ROOT/extra_libs/"*.so "$STAGE/lib/arm64-v8a/"; fi\n(cd "$STAGE" && zip -q -r base.apk lib classes.dex)', 1) if '(cd "$STAGE" && zip -q -r base.apk lib classes.dex)' in s else None), "build_apk: extra_libs (shaderc)")
+
+# 34) Evidencia: ¿el juego importa/usa glslc (compilador GLSL en línea)? Se registra cada import cuyo nombre contenga "glslc".
+def glslc_log(s):
+    if "[glslc] import" in s: return s
+    a = "        auto* where = reinterpret_cast<uint64_t*>(mod.base + r.offset);\n"
+    if a not in s: return None
+    b = ('        if (mod.symbols[sym].name.find("glslc") != std::string::npos || mod.symbols[sym].name.find("Glslc") != std::string::npos)\n'
+         '            fprintf(stdout, "[glslc] import %s (%s)\\n", mod.symbols[sym].name.c_str(), mod.symbols[sym].defined() ? "del propio juego" : "import");\n')
+    return s.replace(a, a + b, 1)
+edit("runtime/src/loader/nso.cpp", glslc_log, "nso.cpp: log de imports glslc")
