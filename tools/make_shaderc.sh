@@ -21,7 +21,7 @@ mkdir -p shaderc/third_party/spirv-tools/external && ln -sfn "$PWD/shaderc/third
 cmake -S shaderc -B b -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static \
   -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
-  -DSHADERC_SKIP_INSTALL=ON -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_CTEST=OFF -DGLSLANG_ENABLE_INSTALL=OFF -DSKIP_GLSLANG_INSTALL=ON -DSPIRV_TOOLS_INSTALL_EMACS_MODE=OFF -DSKIP_SPIRV_TOOLS_INSTALL=ON \
+  -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_CTEST=OFF \
   -DSHADERC_THIRD_PARTY_ROOT_DIR="$PWD/shaderc/third_party" > cmake.log 2>&1 || { tail -15 cmake.log; echo "aviso: cmake falló"; exit 0; }
 cmake --build b --target shaderc_shared -j"$(nproc)" > build.log 2>&1 || { tail -25 build.log; echo "aviso: build de shaderc falló"; exit 0; }
 SO=$(find b -name libshaderc_shared.so | head -1)
