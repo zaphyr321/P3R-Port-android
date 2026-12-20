@@ -1381,3 +1381,13 @@ def ubo_diag(s):
          "            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};\n")
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", ubo_diag, "executor.cpp: diagnóstico UBO")
+
+# 36) perfil_gpu: el archivo se consumía en el frame 4 (antes de que haya UI). Ahora se espera al frame 240 (con la UI ya dibujada).
+def prof_late(s):
+    if "perfil_gpu: esperar" in s: return s
+    a = ('        checked = frame_;\n        const char* data = getenv("NIER_DATA");\n'
+         '        const std::string file = std::string(data ? data : ".") + "/perfil_gpu";\n')
+    if a not in s: return None
+    return s.replace(a, '        checked = frame_;\n        if (frame_ < 240) return;  // perfil_gpu: esperar a la UI (el archivo queda hasta entonces)\n'
+                     '        const char* data = getenv("NIER_DATA");\n        const std::string file = std::string(data ? data : ".") + "/perfil_gpu";\n', 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", prof_late, "executor.cpp: perfil_gpu desde el frame 240")
