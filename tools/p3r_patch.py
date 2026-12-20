@@ -920,6 +920,16 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
                     uint8_t b[256];
                     if (safe_read(b, t->storage, sizeof b))
                         for (uint8_t x : b) nz += x != 0;
+                    const uint64_t mpx = uint64_t{t->desc.width} * t->desc.height;
+                    if (mpx >= 262144) {  // muestra de 256 bytes a mitad de la memoria (un plano de vídeo empieza por el relleno)
+                        uint8_t m[256];
+                        if (safe_read(m, reinterpret_cast<const uint8_t*>(t->storage) + mpx / 2, sizeof m)) {
+                            uint32_t mz = 0, ms = 0;
+                            for (uint8_t x : m) { mz += x != 0; ms += x; }
+                            NVN_LOG("  tex %u (%ux%u fmt 0x%x): a mitad (+%llu) %u/256 no nulos, media %u\n", id, t->desc.width, t->desc.height,
+                                    t->desc.format, static_cast<unsigned long long>(mpx / 2), mz, ms / 256);
+                        }
+                    }
                 }
                 if (say || (brief && (wrote || smp_wrote)) || det)
                     NVN_LOG("  c%u+0x%zx handle %08x -> tex %u (%dx%d fmt 0x%x target %d, binding %d, gpu_written %d, bytes no nulos %u/256) vista %p%s%s | samp %u %p%s%s\n",
@@ -1176,6 +1186,18 @@ def progress_log(s):
             pg_frame = frame_; pg_draws = 0; pg_scr = 0; pg_maxw = pg_maxh = 0; pg_px.clear();
         }
         pg_draws++;
+        {  // película: primer draw a un RT de 1920x1088 -> traza completa y volcado de RTs 15 frames después, y otra 300 más tarde
+            static uint64_t movie_trig = 0; static int mv_state = 0;
+            const Texture* mc = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+            if (!mv_state && mc && mc->desc.width == 1920 && mc->desc.height == 1088) {
+                mv_state = 1; movie_trig = frame_;
+                NVN_LOG("película P3R: primer draw a un RT de 1920x1088 en el frame %llu (traza completa en el %llu y el %llu)\n",
+                        static_cast<unsigned long long>(frame_), static_cast<unsigned long long>(frame_ + 16), static_cast<unsigned long long>(frame_ + 301));
+                fflush(stdout);
+            }
+            if (mv_state == 1 && frame_ >= movie_trig + 15) { mv_state = 2; nvn::nvn2::g_trace_from = frame_ + 1; nvn::request_trace(true); }
+            if (mv_state == 2 && frame_ >= movie_trig + 300) { mv_state = 3; nvn::nvn2::g_trace_from = frame_ + 1; nvn::request_trace(true); }
+        }
         const ProgramStage* ps = st_.stages[static_cast<int>(Stage::Fragment)];
         if (ps) pg_px.insert(ps->print);
         const Texture* pc = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
@@ -1593,3 +1615,35 @@ void update_virtual_touch(AInputEvent* event, int32_t action, int width, int hei
     s = s.replace(b, b + "        if (app->window) update_virtual_touch(event, action, ANativeWindow_getWidth(app->window), ANativeWindow_getHeight(app->window));\n", 1)
     return s
 edit("runtime/src/loader/android_main.cpp", ctl_loader, "android_main.cpp: controles táctiles")
+
+
+# 38) DIAGNÓSTICO P3R: ¿el vídeo decodificado es negro? Cada 40 frames entregados al juego se promedia una rejilla de 32x18
+# del plano Y y del UV (NV12): si Y ronda 16 y UV 128 el vídeo es negro y el problema está en la fuente, no en el dibujo.
+def movie_luma(s):
+    if "luma P3R" in s: return s
+    a = "    size_t n = std::min(out->Capacity(), static_cast<size_t>(info.size));\n    memcpy(out->Base(), data + info.offset, n);\n"
+    if s.count(a) != 1: return None
+    g = a + r"""    {
+        static int luma_n = 0;
+        if (luma_n++ % 40 == 0 && impl_->video && layout.width > 0 && layout.stride > 0) {
+            const uint8_t* y = data + info.offset;
+            const int st = layout.stride, sl = layout.slice > 0 ? layout.slice : layout.height;
+            const size_t uv0 = static_cast<size_t>(st) * sl;
+            uint64_t ys = 0, us = 0, vs = 0; int cnt = 0; int ymin = 255, ymax = 0;
+            for (int gy = 0; gy < 18; gy++)
+                for (int gx = 0; gx < 32; gx++) {
+                    const int px = gx * layout.width / 32, py = gy * layout.height / 18;
+                    const size_t io = static_cast<size_t>(py) * st + px, uo = uv0 + static_cast<size_t>(py / 2) * st + (px & ~1);
+                    if (uo + 1 >= static_cast<size_t>(info.size) || io >= static_cast<size_t>(info.size)) continue;
+                    ys += y[io]; us += y[uo]; vs += y[uo + 1]; cnt++;
+                    ymin = std::min<int>(ymin, y[io]); ymax = std::max<int>(ymax, y[io]);
+                }
+            printf("[movie] luma P3R frame %d (t=%lld us, %d bytes, color %d): Y medio %llu (mín %d, máx %d), U %llu, V %llu\n", luma_n - 1,
+                   static_cast<long long>(info.presentationTimeUs), info.size, layout.color, cnt ? static_cast<unsigned long long>(ys / cnt) : 0ull,
+                   ymin, ymax, cnt ? static_cast<unsigned long long>(us / cnt) : 0ull, cnt ? static_cast<unsigned long long>(vs / cnt) : 0ull);
+            fflush(stdout);
+        }
+    }
+"""
+    return s.replace(a, g, 1)
+edit("runtime/src/nnsdk/movie.cpp", movie_luma, "movie.cpp: luma del vídeo (P3R)")
