@@ -920,7 +920,7 @@ void Executor::nvn2_sync(const ProgramStage* const* stages) {
                     uint8_t b[256];
                     if (safe_read(b, t->storage, sizeof b))
                         for (uint8_t x : b) nz += x != 0;
-                    const uint64_t mpx = uint64_t{t->desc.width} * t->desc.height;
+                    const uint64_t mpx = static_cast<uint64_t>(t->desc.width) * static_cast<uint64_t>(t->desc.height);
                     if (mpx >= 262144) {  // muestra de 256 bytes a mitad de la memoria (un plano de vídeo empieza por el relleno)
                         uint8_t m[256];
                         if (safe_read(m, reinterpret_cast<const uint8_t*>(t->storage) + mpx / 2, sizeof m)) {
