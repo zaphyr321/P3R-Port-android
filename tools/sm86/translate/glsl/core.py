@@ -218,6 +218,10 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return self.dst_f(i, f"({pred(i.v('Pp'), i.v('Pp@not'))} ? {self.src_f(i, 'a')} : {self.src_f(i, 'b')})")
         if op in ("FSETP", "ISETP", "UISETP"):
             return self.setp(i)
+        if op == "UPRMT":  # de la versión "lite" del usuario: mismo prmt que PRMT
+            return self.prmt(i)
+        if op == "PIXLD":  # consulta de píxel (cobertura, etc.): 0
+            return self.dst(i, "0u")
         if op in ("F2FP", "R2UR", "I2F", "UP2UR", "P2R", "TXQ", "FLO", "SGXT", "IABS", "UBREV", "PRMT", "UFLO",
                   "R2P", "ULEA", "USEL", "UPLOP3", "SUST", "SULD", "SURED", "SUATOM"):  # fmt: skip
             return getattr(self, op.lower())(i)
