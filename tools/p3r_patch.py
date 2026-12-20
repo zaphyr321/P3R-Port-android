@@ -1354,3 +1354,30 @@ def glslc_log(s):
          '            fprintf(stdout, "[glslc] import %s (%s)\\n", mod.symbols[sym].name.c_str(), mod.symbols[sym].defined() ? "del propio juego" : "import");\n')
     return s.replace(a, a + b, 1)
 edit("runtime/src/loader/nso.cpp", glslc_log, "nso.cpp: log de imports glslc")
+
+# 35) Diagnóstico de los UBO de los draws gráficos de P3R: qué se enlaza (rango, offset, ceros añadidos, primeros valores) y los límites
+# del dispositivo. Solo los primeros draws con vertex shader de la UI (5eab6d9f996ffb26) y los 12 primeros UBO de otros.
+def ubo_diag(s):
+    if "[ubo-diag]" in s: return s
+    a = "                push_buffer(a.buffer, a.offset, size + zero_pad);\n            }\n            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};\n"
+    if a not in s: return None
+    b = ("                push_buffer(a.buffer, a.offset, size + zero_pad);\n"
+         "                if (r.kind == Resource::UniformBuffer) {\n"
+         "                    static int ubo_diag_n = 0, ubo_diag_ui = 0;\n"
+         "                    const ProgramStage* vsd = st_.stages[static_cast<int>(Stage::Vertex)];\n"
+         "                    const bool ui = vsd && vsd->print == 0x5eab6d9f996ffb26ull;\n"
+         "                    if (ui ? ubo_diag_ui < 40 : ubo_diag_n < 12) {\n"
+         "                        (ui ? ubo_diag_ui : ubo_diag_n)++;\n"
+         "                        const float* f = reinterpret_cast<const float*>(a.data);\n"
+         "                        NVN_LOG(\"[ubo-diag] etapa %d binding %u c%u: game %#llx+%llu size %llu pad %llu | buffer %p off %llu rango %llu dyn %d | alinea %llu maxUBO %u | f0..: %g %g %g %g | %g %g %g %g | %g %g %g %g\\n\",\n"
+         "                                s, r.binding, r.cbuf_index, static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size),\n"
+         "                                static_cast<unsigned long long>(size), static_cast<unsigned long long>(zero_pad), reinterpret_cast<void*>(a.buffer),\n"
+         "                                static_cast<unsigned long long>(a.offset), static_cast<unsigned long long>(size + zero_pad), dynamic ? 1 : 0,\n"
+         "                                static_cast<unsigned long long>(ubo_align), vk()->props.limits.maxUniformBufferRange,\n"
+         "                                f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);\n"
+         "                    }\n"
+         "                }\n"
+         "            }\n"
+         "            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};\n")
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", ubo_diag, "executor.cpp: diagnóstico UBO")
