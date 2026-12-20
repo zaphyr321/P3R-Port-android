@@ -586,7 +586,9 @@ bool fill(uint64_t hash, nvnshader::Translated& t, std::string* error) {
     init();
     if (hash == 0x5eab6d9f996ffb26ull) {  // prueba del VS de la UI: con <datos>/prueba_vs_a se usa la variante A (huella+1 en el paquete)
         static const bool a = access((data_dir() + "/prueba_vs_a").c_str(), F_OK) == 0;
+        static const bool c = access((data_dir() + "/prueba_vs_c").c_str(), F_OK) == 0;  // variante C: estado de cb3 -> sitio en pantalla
         if (a) hash += 1;
+        else if (c) hash += 2;
     }
     std::vector<uint8_t> spv, js;
     Entry es, ej;
