@@ -700,7 +700,7 @@ HOOK = r"""    {   // P3R (NVN2): el código no es de Maxwell; si el paquete SPI
             static std::atomic<int> p3r_miss{0};
             if (++p3r_miss <= 24)
                 NVN_LOG("shader P3R %016llx (%zu bytes): %s\n", static_cast<unsigned long long>(h), out.code_size, err.c_str());
-            if (!NVN_FLAG("sin_passthrough") && out.control) {  // capa 3: SPIR-V mínimo para que la pipeline exista
+            if (NVN_FLAG("con_passthrough") && out.control) {  // capa 3 (opt-in: control+0x714 no identifica bien la etapa en NVN2): SPIR-V mínimo para que la pipeline exista
                 uint32_t sw = 0;
                 memcpy(&sw, static_cast<const uint8_t*>(out.control) + 0x714, 4);
                 if (nvn::spvpack::fill_passthrough(h, static_cast<int>(sw), out.shader, &err)) {
