@@ -1733,9 +1733,9 @@ def first_use(s):
     c = "    note_gpu_work();\n    if (gpu_groups)\n        vkCmdDispatchIndirect"
     if s.count(c) != 1: return None
     d = """    { static std::set<uint64_t> fu_cs;
-      if (fu_cs.insert(cs.print).second) {
+      if (fu_cs.insert(cs->print).second) {
           NVN_LOG("primer uso P3R: f%llu compute %016llx grupos %ux%ux%u%s\\n", static_cast<unsigned long long>(frame_),
-                  static_cast<unsigned long long>(cs.print), x, y, z, gpu_groups ? " (indirecto)" : "");
+                  static_cast<unsigned long long>(cs->print), x, y, z, gpu_groups ? " (indirecto)" : "");
           fflush(stdout);
       } }
     note_gpu_work();
