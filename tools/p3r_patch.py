@@ -1670,3 +1670,38 @@ def wait_hang(s):
 """
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", wait_hang, "executor.cpp: aviso de GPU colgada (migas a los 10 s)")
+
+# 40) DIAGNÓSTICO P3R: el juego se cuelga (en la CPU, sin esperar a la GPU: no sale «GPU colgada») ~120 s y el vigilante de
+# Unreal (FHeartBeat) revienta con SIGSEGV en main+0x18959a4. En ese momento se manda SIGUSR2 a todos los demás hilos: cada uno
+# vuelca su pc y su cadena de x29 (INSTANTÁNEA), así se ve en qué espera cada hilo. Sin la lista de las 64 últimas llamadas.
+def hang_threads(s):
+    if "volcado de hilos P3R" in s: return s
+    a = "        fflush(stdout);\n    }\n    mc.pc = reinterpret_cast<uint64_t>(&park_forever);\n"
+    if s.count(a) != 1: return None
+    b = """        fflush(stdout);
+        fprintf(stdout, "[hilo] volcado de hilos P3R (instantánea de cada hilo)\\n");
+        fflush(stdout);
+        if (DIR* d = opendir("/proc/self/task")) {
+            const int me = gettid();
+            while (dirent* e = readdir(d)) {
+                const int tid = atoi(e->d_name);
+                if (tid <= 0 || tid == me) continue;
+                syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
+                usleep(120000);
+            }
+            closedir(d);
+        }
+        fprintf(stdout, "[hilo] fin del volcado de hilos P3R\\n");
+        fflush(stdout);
+    }
+    mc.pc = reinterpret_cast<uint64_t>(&park_forever);
+"""
+    s = s.replace(a, b, 1)
+    if "#include <cstdlib>" not in s: s = s.replace("#include <cstdio>", "#include <cstdio>\n#include <cstdlib>", 1)
+    if "#include <dirent.h>" not in s:
+        s = s.replace("#include <signal.h>", "#include <signal.h>\n#include <dirent.h>\n#include <sys/syscall.h>", 1) if "#include <signal.h>" in s else "#include <dirent.h>\n#include <sys/syscall.h>\n" + s
+    # las instantáneas no repiten la lista de stubs
+    c = "    dump_recent_stubs(out);\n"
+    if s.count(c) == 1: s = s.replace(c, "    if (sig != SIGUSR2) dump_recent_stubs(out);\n", 1)
+    return s
+edit("runtime/src/loader/crash.cpp", hang_threads, "crash.cpp: volcado de todos los hilos al colgarse (P3R)")
