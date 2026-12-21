@@ -1705,3 +1705,60 @@ def hang_threads(s):
     if s.count(c) == 1: s = s.replace(c, "    if (sig != SIGUSR2) dump_recent_stubs(out);\n", 1)
     return s
 edit("runtime/src/loader/crash.cpp", hang_threads, "crash.cpp: volcado de todos los hilos al colgarse (P3R)")
+
+# 41) DIAGNÓSTICO P3R: el juego se para en el frame ~5-10 (RHIThread sondea la CPU, sin nada pendiente en la cola). Se anota
+# (a) cada combinación vertex/geometry/pixel y cada compute la PRIMERA vez que se usa, con el frame y el nº de draw, y
+# (b) cada entrega de una lectura de la GPU (CopyTextureToBuffer): destino, bytes y los primeros 16 como hex y como floats.
+# El último «primer uso» antes del silencio es el sospechoso; los valores entregados dicen si el juego recibe basura/NaN/ceros.
+def first_use(s):
+    if "primer uso P3R" in s: return s
+    a = "        pg_draws++;\n        {  // película:"
+    if s.count(a) != 1: return None
+    b = """        pg_draws++;
+        {  // primer uso de cada combinación de shaders (log)
+            static std::set<std::tuple<uint64_t, uint64_t, uint64_t>> fu_seen;
+            auto sp = [&](Stage k) -> uint64_t { const ProgramStage* q = st_.stages[static_cast<int>(k)]; return q ? q->print : 0; };
+            const auto key = std::make_tuple(sp(Stage::Vertex), sp(Stage::Geometry), sp(Stage::Fragment));
+            if (fu_seen.insert(key).second) {
+                const Texture* c0 = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+                NVN_LOG("primer uso P3R: f%llu draw %d vs %016llx gs %016llx ps %016llx -> RT %ux%u fmt 0x%x (%u colores)\\n",
+                        static_cast<unsigned long long>(frame_), pg_draws, static_cast<unsigned long long>(std::get<0>(key)),
+                        static_cast<unsigned long long>(std::get<1>(key)), static_cast<unsigned long long>(std::get<2>(key)),
+                        c0 ? c0->desc.width : 0u, c0 ? c0->desc.height : 0u, c0 ? c0->desc.format : 0u, unsigned(st_.rt.count));
+                fflush(stdout);
+            }
+        }
+        {  // película:"""
+    s = s.replace(a, b, 1)
+    c = "    note_gpu_work();\n    if (gpu_groups)\n        vkCmdDispatchIndirect"
+    if s.count(c) != 1: return None
+    d = """    { static std::set<uint64_t> fu_cs;
+      if (fu_cs.insert(cs.print).second) {
+          NVN_LOG("primer uso P3R: f%llu compute %016llx grupos %ux%ux%u%s\\n", static_cast<unsigned long long>(frame_),
+                  static_cast<unsigned long long>(cs.print), x, y, z, gpu_groups ? " (indirecto)" : "");
+          fflush(stdout);
+      } }
+    note_gpu_work();
+    if (gpu_groups)
+        vkCmdDispatchIndirect"""
+    s = s.replace(c, d, 1)
+    e = "        if (r.rows <= 1 && r.slices <= 1) {\n            memcpy(r.dst, r.src, r.bytes);\n            continue;\n"
+    if s.count(e) != 1: return None
+    f = """        if (r.rows <= 1 && r.slices <= 1) {
+            memcpy(r.dst, r.src, r.bytes);
+            { static int rb_n = 0;
+              if (rb_n < 40) {
+                  rb_n++;
+                  uint32_t w[4] = {0, 0, 0, 0}; memcpy(w, r.src, std::min<size_t>(r.bytes, sizeof w));
+                  float fl[4]; memcpy(fl, w, sizeof fl);
+                  NVN_LOG("lectura GPU entregada P3R: f%llu envío %llu a %p, %u bytes: %08x %08x %08x %08x = %g %g %g %g\\n",
+                          static_cast<unsigned long long>(frame_), static_cast<unsigned long long>(f.submit), static_cast<void*>(r.dst),
+                          unsigned(r.bytes), w[0], w[1], w[2], w[3], fl[0], fl[1], fl[2], fl[3]);
+                  fflush(stdout);
+              } }
+            continue;
+"""
+    s = s.replace(e, f, 1)
+    if "#include <tuple>" not in s: s = s.replace("#include <set>", "#include <set>\n#include <tuple>", 1) if "#include <set>" in s else "#include <tuple>\n#include <set>\n" + s
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", first_use, "executor.cpp: primer uso de shaders y entrega de lecturas (P3R)")
