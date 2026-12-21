@@ -1647,3 +1647,26 @@ def movie_luma(s):
 """
     return s.replace(a, g, 1)
 edit("runtime/src/nnsdk/movie.cpp", movie_luma, "movie.cpp: luma del vídeo (P3R)")
+
+# 39) DIAGNÓSTICO P3R: GPU colgada. wait_slot esperaba UINT64_MAX y crumb_report solo salía con DEVICE_LOST; si un shader no acaba
+# nunca, el juego aborta por su cuenta 120 s después sin una línea en el log. Ahora se espera de 5 s en 5 s y a los 10 s se vuelca
+# el informe de migas (flag `migas`): última miga empezada/acabada, shaders de la culpable y su código (migas_<hash>).
+def wait_hang(s):
+    if "GPU colgada" in s: return s
+    a = "    if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) crumb_report();\n"
+    if s.count(a) != 1: return None
+    b = """    {
+        VkResult wr;
+        int waits = 0;
+        while ((wr = vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, 5000000000ull)) == VK_TIMEOUT) {
+            waits++;
+            NVN_LOG("GPU colgada: %d s esperando el envío %llu (%s)\\n", waits * 5, static_cast<unsigned long long>(f.submit),
+                    crumbs_on_ ? "migas activas" : "sin migas: crea el fichero `migas` en la carpeta de datos");
+            if (waits >= 2) crumb_report();
+            fflush(stdout);
+        }
+        if (wr == VK_ERROR_DEVICE_LOST) crumb_report();
+    }
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", wait_hang, "executor.cpp: aviso de GPU colgada (migas a los 10 s)")
