@@ -1762,3 +1762,26 @@ def first_use(s):
     if "#include <tuple>" not in s: s = s.replace("#include <set>", "#include <set>\n#include <tuple>", 1) if "#include <set>" in s else "#include <tuple>\n#include <set>\n" + s
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", first_use, "executor.cpp: primer uso de shaders y entrega de lecturas (P3R)")
+
+# 42) DIAGNÓSTICO P3R: en la ejecución buena (e73a2d60) los draws con el vertex 5a90261b / geometry bb3506f8 (pases en capas:
+# 64x64 de 16 capas y el LUT 32x32) estaban SALTADOS (JSON sin stage/refl); en todas las que se paran, se ejecutan. Flag
+# `saltar_capas` en la carpeta de datos: los salta a propósito, para separar esa causa de las demás con un solo cambio.
+def skip_layers(s):
+    if "saltar_capas" in s: return s
+    a = "        {  // película: primer draw a un RT de 1920x1088"
+    if s.count(a) != 1: return None
+    b = """        {  // saltar_capas: el pase en capas (VS 5a90261b + GS bb3506f8) no se dibuja
+            static const bool skip_layers_on = NVN_FLAG("saltar_capas");
+            if (skip_layers_on) {
+                const ProgramStage* v0 = st_.stages[static_cast<int>(Stage::Vertex)];
+                if (v0 && v0->print == 0x5a90261bcbc39154ull) {
+                    static int sl_n = 0;
+                    if (nvn::first_times(sl_n, 3)) NVN_LOG("saltar_capas: draws del pase en capas saltados a propósito (f%llu)\\n", static_cast<unsigned long long>(frame_));
+                    skipped_draws_++;
+                    return;
+                }
+            }
+        }
+        {  // película: primer draw a un RT de 1920x1088"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", skip_layers, "executor.cpp: flag saltar_capas (P3R)")
