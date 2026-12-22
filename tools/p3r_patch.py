@@ -1813,29 +1813,71 @@ def gate_diag(s):
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", gate_diag, "executor.cpp: diagnósticos pesados solo con flag (P3R)")
 
-# 44) P3R: volcar también la c1 del shader (sh_<hash>.c1). El volcado .code solo llega hasta control[0x40] (el código); las
-# constantes del propio shader (tablas de salto BRX, coeficientes LUT) están tras él, en code+control[0x700]..code+control[0x704],
-# y sin ellas el traductor no puede estructurar los BRX (cae a switch(pc)). Mismo formato que lee tools/sm86/p3r_batch.py.
-def dump_c1(s):
-    if '".c1"' in s: return s
-    a = """                        if (FILE* f = fopen((dir + nm + ".ctrl").c_str(), "wb")) { fwrite(cb.data(), 1, got, f); fclose(f); }
+# 44) P3R: la c1 de los shaders de NVN2 (Switch 2). set_stage_constants solo conocía el layout de NVN1 (control[0x700]..[0x704]);
+# en P3R esos campos tienen otra cosa (p. ej. 0x21910a80 y 0x66 en e5b3c5e4), así que `constants` quedaba a 0 y el shader
+# leía una c1 vacía: tablas de salto BRX a 0 (pc = r0 = 0 -> el switch(pc) da vueltas hasta LOOP_CAP), coeficientes del LUT a 0...
+# En el control de NVN2 el código acaba en control[0x40] (el .code volcado) y la c1 va justo después: code+[0x40] .. code+[0x44]
+# (los shaders sin constantes tienen [0x44] == [0x40]; con constantes, p. ej. 0x9400 -> 0x9600). Se vuelca además sh_<huella>.c1 la
+# primera vez que un shader la usa en un draw (con el juego ya con la memoria escrita) y se registra en el log. Interruptor
+# sin_c1_nvn2 para volver al comportamiento anterior.
+def nvn2_c1(s):
+    if "sin_c1_nvn2" in s: return s
+    a = """    if (end > begin && end - begin <= 0x10000) {
+        stage.constants = stage.code + begin;
+        stage.constants_size = end - begin;
+    }
+}
 """
     if s.count(a) != 1: return None
-    b = a + """                        if (got >= 0x708) {
-                            uint32_t c_begin = 0, c_end = 0;
-                            memcpy(&c_begin, cb.data() + 0x700, 4);
-                            memcpy(&c_end, cb.data() + 0x704, 4);
-                            static int c1_ok = 0, c1_fail = 0, c1_none = 0;
-                            if (c_end > c_begin && c_end - c_begin <= 0x10000 && stages[k].code) {
-                                std::vector<uint8_t> c1(c_end - c_begin);
-                                const size_t c1_got = safe_copy(c1.data(), reinterpret_cast<const void*>(stages[k].code + c_begin), c1.size());
-                                FILE* f1 = c1_got == c1.size() ? fopen((dir + nm + ".c1").c_str(), "wb") : nullptr;
-                                if (f1) { fwrite(c1.data(), 1, c1.size(), f1); fclose(f1); c1_ok++; }
-                                else if (c1_fail++ < 5) NVN_LOG("c1 P3R: no se pudo volcar sh_%016llx (ctrl 0x700=%#x 0x704=%#x, leídos %zu de %zu)\n", static_cast<unsigned long long>(hh), c_begin, c_end, c1_got, c1.size());
-                            } else c1_none++;
-                            if (c1_ok + c1_fail + c1_none <= 3 || (c1_ok + c1_fail + c1_none) % 200 == 0)
-                                NVN_LOG("c1 P3R: volcadas %d, fallidas %d, sin constantes %d (último sh_%016llx, ctrl 0x700=%#x 0x704=%#x)\n", c1_ok, c1_fail, c1_none, static_cast<unsigned long long>(hh), c_begin, c_end);
-                        } else NVN_LOG("c1 P3R: control demasiado corto (%zu bytes), sin c1\n", got);
+    b = """    if (end > begin && end - begin <= 0x10000) {
+        stage.constants = stage.code + begin;
+        stage.constants_size = end - begin;
+    } else {
+        static const bool off = NVN_FLAG("sin_c1_nvn2");
+        uint32_t b2 = 0, e2 = 0;
+        memcpy(&b2, control + 0x40, 4);
+        memcpy(&e2, control + 0x44, 4);
+        if (!off && b2 >= 16 && e2 > b2 && e2 - b2 <= 0x10000 && (b2 & 3) == 0 && (e2 & 3) == 0) {
+            stage.constants = stage.code + b2;
+            stage.constants_size = e2 - b2;
+            static int c1n = 0;
+            if (nvn::first_times(c1n, 6))
+                NVN_LOG("c1 P3R (NVN2): code+%#x, %u bytes (control[0x40]/[0x44])\n", b2, e2 - b2);
+        }
+    }
+}
 """
     return s.replace(a, b, 1)
-edit("runtime/src/nnsdk/nvn/program.cpp", dump_c1, "program.cpp: volcar sh_<hash>.c1 (P3R)")
+edit("runtime/src/nnsdk/nvn/program.cpp", nvn2_c1, "program.cpp: c1 de NVN2 en control[0x40]..[0x44] (P3R)")
+
+def dump_c1_exec(s):
+    if "c1_seen" in s: return s
+    a = """                if (r.cbuf_index == kShaderConstantsBank)
+                    range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
+"""
+    if s.count(a) != 1: return None
+    b = a + """                if (r.cbuf_index == kShaderConstantsBank && range.address && range.size && st_.stages[s]->print) {
+                    static std::set<uint64_t> c1_seen;
+                    if (c1_seen.insert(st_.stages[s]->print).second) {  // volcado de la c1 de cada shader, ya con la memoria escrita
+                        std::vector<uint8_t> c1b(range.size);
+                        bool okc = safe_read(c1b.data(), reinterpret_cast<const void*>(range.address), c1b.size());
+                        if (okc) {
+                            const char* dd = getenv("NIER_DATA");
+                            const std::string dir = std::string(dd ? dd : "/sdcard/NieR") + "/shaders";
+                            mkdir(dir.c_str(), 0775);
+                            char nm[64];
+                            snprintf(nm, sizeof nm, "/sh_%016llx.c1", static_cast<unsigned long long>(st_.stages[s]->print));
+                            if (FILE* f1 = fopen((dir + nm).c_str(), "wb")) { fwrite(c1b.data(), 1, c1b.size(), f1); fclose(f1); }
+                        }
+                        static int c1l = 0;
+                        if (nvn::first_times(c1l, 12) || !okc)
+                            NVN_LOG("c1 P3R: shader %016llx etapa %d, %llu bytes %s\n", static_cast<unsigned long long>(st_.stages[s]->print), s,
+                                    static_cast<unsigned long long>(range.size), okc ? "volcados a sh_<huella>.c1" : "ILEGIBLES");
+                    }
+                }
+"""
+    s = s.replace(a, b, 1)
+    for inc in ("#include <set>", "#include <vector>", "#include <sys/stat.h>"):
+        if inc not in s: s = inc + "\n" + s
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", dump_c1_exec, "executor.cpp: volcar sh_<huella>.c1 al primer uso (P3R)")
