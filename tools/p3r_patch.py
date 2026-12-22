@@ -1883,3 +1883,35 @@ def dump_c1_exec(s):
         if inc not in s: s = inc + "\n" + s
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", dump_c1_exec, "executor.cpp: volcar sh_<huella>.c1 al primer uso (P3R)")
+
+def dump_c1_ext(s):
+    if "c1_ext_seen" in s: return s
+    a = """                        static int c1l = 0;
+                        if (nvn::first_times(c1l, 12) || !okc)"""
+    if s.count(a) != 1: return None
+    b = """                        {
+                            static std::set<uint64_t> c1_ext_seen;
+                            static int c1x = 0;
+                            if (c1_ext_seen.insert(st_.stages[s]->print).second && c1x < 40) {
+                                c1x++;
+                                const char* dd2 = getenv("NIER_DATA");
+                                const std::string dir2 = std::string(dd2 ? dd2 : "/sdcard/NieR") + "/shaders";
+                                const uint64_t cb = st_.stages[s]->code, ce = cb + st_.stages[s]->code_size;
+                                struct Win { const char* ext; uint64_t from; size_t len; } wins[] = {
+                                    {".tail", ce > 0x100 ? ce - 0x100 : ce, 0x4000},
+                                    {".near", range.address > 0x400 ? range.address - 0x400 : range.address, 0xC00},
+                                };
+                                for (const auto& w : wins) {
+                                    std::vector<uint8_t> wb(w.len);
+                                    if (!safe_read(wb.data(), reinterpret_cast<const void*>(w.from), wb.size())) continue;
+                                    char nm2[64];
+                                    snprintf(nm2, sizeof nm2, "/sh_%016llx%s", static_cast<unsigned long long>(st_.stages[s]->print), w.ext);
+                                    if (FILE* f2 = fopen((dir2 + nm2).c_str(), "wb")) { fwrite(wb.data(), 1, wb.size(), f2); fclose(f2); }
+                                }
+                                NVN_LOG("c1 P3R: shader %016llx code %#llx tam %llu c1 %#llx; volcado .tail/.near\\n", static_cast<unsigned long long>(st_.stages[s]->print),
+                                        static_cast<unsigned long long>(cb), static_cast<unsigned long long>(st_.stages[s]->code_size), static_cast<unsigned long long>(range.address));
+                            }
+                        }
+""" + a
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", dump_c1_ext, "executor.cpp: volcar .tail/.near alrededor de c1 (diagnostico)")
