@@ -1,0 +1,21 @@
+name: sm86-check
+
+# Validacion rapida del traductor SM86 -> SPIR-V cuando cambia tools/sm86 (sin construir el APK).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/sm86/**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar e importar el traductor
+        run: |
+          python3 -m compileall -q tools/sm86
+          cd tools/sm86 && python3 -c "import p3r_batch, translate.glsl as g; print('import ok', hasattr(g,'translate'))"

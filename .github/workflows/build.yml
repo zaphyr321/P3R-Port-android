@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main, diag-v8, shim-dlopen]
+    # actualizar el traductor (tools/sm86) o la documentacion no necesita reconstruir el APK:
+    # los paquetes SPIR-V se leen del telefono en P3R_Extracted, y sm86-check.yml valida el traductor en segundos.
+    paths-ignore:
+      - 'tools/sm86/**'
+      - '**/*.md'
 
 permissions:
   contents: read

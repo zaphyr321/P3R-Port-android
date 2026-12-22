@@ -1785,3 +1785,30 @@ def skip_layers(s):
         {  // película: primer draw a un RT de 1920x1088"""
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", skip_layers, "executor.cpp: flag saltar_capas (P3R)")
+
+# 43) LIMPIEZA P3R: los diagnósticos pesados pasan a ser opcionales (se activan creando un fichero vacío en <datos>):
+#   traza_p3r      -> traza completa + volcado de RTs (.ppm) cuando cambia el nº de draws y alrededor de la película
+#   diag_primer_uso-> log «primer uso P3R» de cada combinación de shaders y valores de las lecturas de la GPU
+#   diag_ubo       -> log [ubo-diag] de los uniform buffers
+# Sin los ficheros no se escribe nada de esto (ni se toca la GPU para ello).
+def gate_diag(s):
+    if "diag_primer_uso" in s: return s
+    reps = [
+      ("              if (pg_frame >= 100 && pg_last >= 0 && (pg_draws * 2",
+       "              static const bool traza_on = NVN_FLAG(\"traza_p3r\");\n              if (traza_on && pg_frame >= 100 && pg_last >= 0 && (pg_draws * 2"),
+      ("            if (!mv_state && mc && mc->desc.width == 1920",
+       "            static const bool traza_mv = NVN_FLAG(\"traza_p3r\");\n            if (traza_mv && !mv_state && mc && mc->desc.width == 1920"),
+      ("            if (fu_seen.insert(key).second) {",
+       "            static const bool fu_on = NVN_FLAG(\"diag_primer_uso\");\n            if (fu_on && fu_seen.insert(key).second) {"),
+      ("      if (fu_cs.insert(cs->print).second) {",
+       "      static const bool fu_cs_on = NVN_FLAG(\"diag_primer_uso\");\n      if (fu_cs_on && fu_cs.insert(cs->print).second) {"),
+      ("              if (rb_n < 40) {",
+       "              static const bool rb_on = NVN_FLAG(\"diag_primer_uso\");\n              if (rb_on && rb_n < 40) {"),
+      ("                    if (ui ? ubo_diag_ui < 40 : ubo_diag_n < 12) {",
+       "                    static const bool ubo_diag_on = NVN_FLAG(\"diag_ubo\");\n                    if (ubo_diag_on && (ui ? ubo_diag_ui < 40 : ubo_diag_n < 12)) {"),
+    ]
+    for a, b in reps:
+        if s.count(a) != 1: return None
+        s = s.replace(a, b, 1)
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", gate_diag, "executor.cpp: diagnósticos pesados solo con flag (P3R)")
