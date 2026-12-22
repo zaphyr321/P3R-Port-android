@@ -1812,3 +1812,25 @@ def gate_diag(s):
         s = s.replace(a, b, 1)
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", gate_diag, "executor.cpp: diagnósticos pesados solo con flag (P3R)")
+
+# 44) P3R: volcar también la c1 del shader (sh_<hash>.c1). El volcado .code solo llega hasta control[0x40] (el código); las
+# constantes del propio shader (tablas de salto BRX, coeficientes LUT) están tras él, en code+control[0x700]..code+control[0x704],
+# y sin ellas el traductor no puede estructurar los BRX (cae a switch(pc)). Mismo formato que lee tools/sm86/p3r_batch.py.
+def dump_c1(s):
+    if '".c1"' in s: return s
+    a = """                        if (FILE* f = fopen((dir + nm + ".ctrl").c_str(), "wb")) { fwrite(cb.data(), 1, got, f); fclose(f); }
+"""
+    if s.count(a) != 1: return None
+    b = a + """                        if (got >= 0x708) {
+                            uint32_t c_begin = 0, c_end = 0;
+                            memcpy(&c_begin, cb.data() + 0x700, 4);
+                            memcpy(&c_end, cb.data() + 0x704, 4);
+                            if (c_end > c_begin && c_end - c_begin <= 0x10000 && stages[k].code) {
+                                std::vector<uint8_t> c1(c_end - c_begin);
+                                if (safe_copy(c1.data(), reinterpret_cast<const void*>(stages[k].code + c_begin), c1.size()) == c1.size())
+                                    if (FILE* f = fopen((dir + nm + ".c1").c_str(), "wb")) { fwrite(c1.data(), 1, c1.size(), f); fclose(f); }
+                            }
+                        }
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", dump_c1, "program.cpp: volcar sh_<hash>.c1 (P3R)")
