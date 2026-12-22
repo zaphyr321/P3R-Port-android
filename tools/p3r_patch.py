@@ -1816,8 +1816,8 @@ edit("runtime/src/nnsdk/nvn/executor.cpp", gate_diag, "executor.cpp: diagnóstic
 # 44) P3R: la c1 de los shaders de NVN2 (Switch 2). set_stage_constants solo conocía el layout de NVN1 (control[0x700]..[0x704]);
 # en P3R esos campos tienen otra cosa (p. ej. 0x21910a80 y 0x66 en e5b3c5e4), así que `constants` quedaba a 0 y el shader
 # leía una c1 vacía: tablas de salto BRX a 0 (pc = r0 = 0 -> el switch(pc) da vueltas hasta LOOP_CAP), coeficientes del LUT a 0...
-# En el control de NVN2 el código acaba en control[0x40] (el .code volcado) y la c1 va justo después: code+[0x40] .. code+[0x44]
-# (los shaders sin constantes tienen [0x44] == [0x40]; con constantes, p. ej. 0x9400 -> 0x9600). Se vuelca además sh_<huella>.c1 la
+# En el control de NVN2, control[0x700] es un puntero de 64 bits a la c1 (p. ej. 0x6622910a80 en e5b3c5e4) y su tamaño está en
+# control[0x3c] (0x118 = 70 palabras: coeficientes y tablas BRX). La versión anterior leía code+[0x40] y salía todo a cero. Se vuelca además sh_<huella>.c1 la
 # primera vez que un shader la usa en un draw (con el juego ya con la memoria escrita) y se registra en el log. Interruptor
 # sin_c1_nvn2 para volver al comportamiento anterior.
 def nvn2_c1(s):
@@ -1834,21 +1834,23 @@ def nvn2_c1(s):
         stage.constants_size = end - begin;
     } else {
         static const bool off = NVN_FLAG("sin_c1_nvn2");
-        uint32_t b2 = 0, e2 = 0;
-        memcpy(&b2, control + 0x40, 4);
-        memcpy(&e2, control + 0x44, 4);
-        if (!off && b2 >= 16 && e2 > b2 && e2 - b2 <= 0x10000 && (b2 & 3) == 0 && (e2 & 3) == 0) {
-            stage.constants = stage.code + b2;
-            stage.constants_size = e2 - b2;
+        uint64_t cptr = 0;
+        uint32_t csize = 0;
+        memcpy(&cptr, control + 0x700, 8);
+        memcpy(&csize, control + 0x3c, 4);
+        if (!off && csize >= 4 && csize <= 0x10000 && (cptr >> 32) >= 0x10 && (cptr >> 32) <= 0xff && (cptr & 3) == 0) {
+            stage.constants = cptr;
+            stage.constants_size = (csize + 3) & ~3u;
             static int c1n = 0;
             if (nvn::first_times(c1n, 6))
-                NVN_LOG("c1 P3R (NVN2): code+%#x, %u bytes (control[0x40]/[0x44])\\n", b2, e2 - b2);
+                NVN_LOG("c1 P3R (NVN2): puntero %#llx, %u bytes (control[0x700] u64, tamano en control[0x3c])\\n",
+                        static_cast<unsigned long long>(cptr), csize);
         }
     }
 }
 """
     return s.replace(a, b, 1)
-edit("runtime/src/nnsdk/nvn/program.cpp", nvn2_c1, "program.cpp: c1 de NVN2 en control[0x40]..[0x44] (P3R)")
+edit("runtime/src/nnsdk/nvn/program.cpp", nvn2_c1, "program.cpp: c1 de NVN2: puntero en control[0x700] y tamano en [0x3c] (P3R)")
 
 def dump_c1_exec(s):
     if "c1_seen" in s: return s
