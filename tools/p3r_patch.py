@@ -1842,7 +1842,7 @@ def nvn2_c1(s):
             stage.constants_size = e2 - b2;
             static int c1n = 0;
             if (nvn::first_times(c1n, 6))
-                NVN_LOG("c1 P3R (NVN2): code+%#x, %u bytes (control[0x40]/[0x44])\n", b2, e2 - b2);
+                NVN_LOG("c1 P3R (NVN2): code+%#x, %u bytes (control[0x40]/[0x44])\\n", b2, e2 - b2);
         }
     }
 }
@@ -1871,7 +1871,7 @@ def dump_c1_exec(s):
                         }
                         static int c1l = 0;
                         if (nvn::first_times(c1l, 12) || !okc)
-                            NVN_LOG("c1 P3R: shader %016llx etapa %d, %llu bytes %s\n", static_cast<unsigned long long>(st_.stages[s]->print), s,
+                            NVN_LOG("c1 P3R: shader %016llx etapa %d, %llu bytes %s\\n", static_cast<unsigned long long>(st_.stages[s]->print), s,
                                     static_cast<unsigned long long>(range.size), okc ? "volcados a sh_<huella>.c1" : "ILEGIBLES");
                     }
                 }
