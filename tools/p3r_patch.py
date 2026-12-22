@@ -1825,12 +1825,17 @@ def dump_c1(s):
                             uint32_t c_begin = 0, c_end = 0;
                             memcpy(&c_begin, cb.data() + 0x700, 4);
                             memcpy(&c_end, cb.data() + 0x704, 4);
+                            static int c1_ok = 0, c1_fail = 0, c1_none = 0;
                             if (c_end > c_begin && c_end - c_begin <= 0x10000 && stages[k].code) {
                                 std::vector<uint8_t> c1(c_end - c_begin);
-                                if (safe_copy(c1.data(), reinterpret_cast<const void*>(stages[k].code + c_begin), c1.size()) == c1.size())
-                                    if (FILE* f = fopen((dir + nm + ".c1").c_str(), "wb")) { fwrite(c1.data(), 1, c1.size(), f); fclose(f); }
-                            }
-                        }
+                                const size_t c1_got = safe_copy(c1.data(), reinterpret_cast<const void*>(stages[k].code + c_begin), c1.size());
+                                FILE* f1 = c1_got == c1.size() ? fopen((dir + nm + ".c1").c_str(), "wb") : nullptr;
+                                if (f1) { fwrite(c1.data(), 1, c1.size(), f1); fclose(f1); c1_ok++; }
+                                else if (c1_fail++ < 5) NVN_LOG("c1 P3R: no se pudo volcar sh_%016llx (ctrl 0x700=%#x 0x704=%#x, leídos %zu de %zu)\n", static_cast<unsigned long long>(hh), c_begin, c_end, c1_got, c1.size());
+                            } else c1_none++;
+                            if (c1_ok + c1_fail + c1_none <= 3 || (c1_ok + c1_fail + c1_none) % 200 == 0)
+                                NVN_LOG("c1 P3R: volcadas %d, fallidas %d, sin constantes %d (último sh_%016llx, ctrl 0x700=%#x 0x704=%#x)\n", c1_ok, c1_fail, c1_none, static_cast<unsigned long long>(hh), c_begin, c_end);
+                        } else NVN_LOG("c1 P3R: control demasiado corto (%zu bytes), sin c1\n", got);
 """
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", dump_c1, "program.cpp: volcar sh_<hash>.c1 (P3R)")
