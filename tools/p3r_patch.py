@@ -1919,3 +1919,20 @@ def dump_c1_ext(s):
 """ + a
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", dump_c1_ext, "executor.cpp: volcar .tail/.near alrededor de c1 (diagnostico)")
+
+def dump_tail_orig(s):
+    if "tailorig" in s: return s
+    a = """                        if (FILE* f = fopen((dir + nm + ".ctrl").c_str(), "wb")) { fwrite(cb.data(), 1, got, f); fclose(f); }
+"""
+    if s.count(a) != 1: return None
+    b = a + """                        {   // lo que el juego tiene justo despues del codigo (direccion original, no la copia): donde puede estar c1
+                            std::vector<uint8_t> tb(0x1000, 0);
+                            size_t okt = 0;
+                            for (size_t po = 0; po < tb.size(); po += 256)
+                                if (safe_copy(tb.data() + po, reinterpret_cast<const void*>(stages[k].code + csz + po), 256) == 256) okt += 256;
+                            if (okt) if (FILE* f = fopen((dir + nm + ".tailorig").c_str(), "wb")) { fwrite(tb.data(), 1, tb.size(), f); fclose(f); }
+                            if (dumped <= 3) NVN_LOG("tailorig sh_%016llx: %llu de 4096 bytes legibles tras el codigo original %#llx\\n", static_cast<unsigned long long>(hh), static_cast<unsigned long long>(okt), static_cast<unsigned long long>(stages[k].code));
+                        }
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/program.cpp", dump_tail_orig, "program.cpp: volcar .tailorig (memoria original tras el codigo)")
