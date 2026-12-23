@@ -1899,11 +1899,15 @@ def dump_c1_ext(s):
                                 const uint64_t cb = st_.stages[s]->code, ce = cb + st_.stages[s]->code_size;
                                 struct Win { const char* ext; uint64_t from; size_t len; } wins[] = {
                                     {".tail", ce > 0x100 ? ce - 0x100 : ce, 0x4000},
-                                    {".near", range.address > 0x400 ? range.address - 0x400 : range.address, 0xC00},
+                                    {".near", range.address > 0x1000 ? range.address - 0x1000 : range.address, 0x3000},
                                 };
                                 for (const auto& w : wins) {
-                                    std::vector<uint8_t> wb(w.len);
-                                    if (!safe_read(wb.data(), reinterpret_cast<const void*>(w.from), wb.size())) continue;
+                                    std::vector<uint8_t> wb(w.len, 0);
+                                    size_t okb = 0;  // por paginas de 256 bytes: lo ilegible queda en cero
+                                    for (size_t po = 0; po < wb.size(); po += 256)
+                                        if (safe_read(wb.data() + po, reinterpret_cast<const void*>(w.from + po), 256)) okb += 256;
+                                    NVN_LOG("c1 P3R: ventana %s desde %#llx: %llu de %llu bytes legibles\\n", w.ext, static_cast<unsigned long long>(w.from),
+                                            static_cast<unsigned long long>(okb), static_cast<unsigned long long>(wb.size()));
                                     char nm2[64];
                                     snprintf(nm2, sizeof nm2, "/sh_%016llx%s", static_cast<unsigned long long>(st_.stages[s]->print), w.ext);
                                     if (FILE* f2 = fopen((dir2 + nm2).c_str(), "wb")) { fwrite(wb.data(), 1, wb.size(), f2); fclose(f2); }
