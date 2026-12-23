@@ -1936,3 +1936,31 @@ def dump_tail_orig(s):
 """
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/program.cpp", dump_tail_orig, "program.cpp: volcar .tailorig (memoria original tras el codigo)")
+
+def nvn2_c1_orig_h(s):
+    if "orig_code" in s: return s
+    a = "    size_t code_size = 0;\n"
+    if s.count(a) != 1: return None
+    return s.replace(a, a + "    uint64_t orig_code = 0;  // P3R: direccion del codigo en la memoria del juego (code es una copia de code_size bytes)\n", 1)
+edit("runtime/src/nnsdk/nvn/objects.h", nvn2_c1_orig_h, "objects.h: ProgramStage::orig_code (P3R)")
+
+def nvn2_c1_orig_cpp(s):
+    if "stage.orig_code" in s: return s
+    a = """        if (!off && csize >= 4 && csize <= 0x10000 && (cptr >> 32) >= 0x10 && (cptr >> 32) <= 0xff && (cptr & 3) == 0) {
+            stage.constants = cptr;
+            stage.constants_size = (csize + 3) & ~3u;"""
+    if s.count(a) != 1: return None
+    b = """        uint32_t cend = 0;
+        memcpy(&cend, control + 0x40, 4);  // NVN2: c1 va justo tras el codigo (code + control[0x40]), tamano en control[0x3c]
+        (void)cptr;
+        if (!off && stage.orig_code && csize >= 4 && csize <= 0x10000 && cend >= 16 && cend <= (4u << 20)) {
+            cptr = stage.orig_code + cend;
+            stage.constants = cptr;
+            stage.constants_size = (csize + 3) & ~3u;"""
+    s = s.replace(a, b, 1)
+    a2 = "            p->stages[k].code = snap;\n"
+    if s.count(a2) != 1: return None
+    s = s.replace(a2, "            p->stages[k].orig_code = stages[k].code;\n" + a2, 1)
+    s = s.replace('puntero %#llx, %u bytes (control[0x700] u64, tamano en control[0x3c])', 'direccion %#llx = codigo original + control[0x40], %u bytes (control[0x3c])')
+    return s
+edit("runtime/src/nnsdk/nvn/program.cpp", nvn2_c1_orig_cpp, "program.cpp: c1 NVN2 = codigo original + control[0x40] (P3R)")
