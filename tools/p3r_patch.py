@@ -1288,6 +1288,7 @@ def atlas_collect(s):
     return s
 edit("runtime/src/nnsdk/nvn/executor.cpp", atlas_collect, "executor.cpp: volcado del atlas de letras (P3R)")
 
+
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
 
@@ -2070,3 +2071,85 @@ def crash_diag_draw(s):
 """
     return s.replace(a, b, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", crash_diag_draw, "executor.cpp: log de los draws del G-buffer (crash Mali, P3R)")
+
+# Mali cae (SIGSEGV en el driver) al crear la primera pipeline solo de profundidad (vertex sin fragment): se le da un
+# fragment vacío. Y si aun así una pipeline tira el driver, la siguiente ejecución la salta (p3r_pipeline_lewati.txt).
+def depth_only_fs(s):
+    if "p3r_empty_fs" in s: return s
+    head = "VkResult make_graphics_pipeline(const PipelineKey& key, const VkShaderModule* modules, uint64_t vs_inputs,"
+    a = "    pi.stageCount = static_cast<uint32_t>(stages.size());\n    pi.pStages = stages.data();\n    pi.pVertexInputState = &vi;\n"
+    if s.count(head) < 1 or s.count(a) != 1: return None
+    fn = """VkShaderModule p3r_empty_fs() {  // void main(){}
+    static const VkShaderModule m = [] {
+        static const uint32_t code[] = {0x7230203,0x10000,0x8000b,0x6,0x0,0x20011,0x1,0x6000b,0x1,0x4c534c47,0x6474732e,
+            0x3035342e,0x0,0x3000e,0x0,0x1,0x5000f,0x4,0x4,0x6e69616d,0x0,0x30010,0x4,0x7,0x30003,0x2,0x1c2,0x40005,0x4,
+            0x6e69616d,0x0,0x20013,0x2,0x30021,0x3,0x2,0x50036,0x2,0x4,0x0,0x3,0x200f8,0x5,0x100fd,0x10038};
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = sizeof code;
+        ci.pCode = code;
+        VkShaderModule out = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(vk()->device, &ci, nullptr, &out) != VK_SUCCESS) out = VK_NULL_HANDLE;
+        return out;
+    }();
+    return m;
+}
+
+"""
+    s = s.replace(head, fn + head, 1)
+    b = """    bool p3r_vertex = false, p3r_fragment = false;
+    for (const auto& si : stages) {
+        p3r_vertex |= si.stage == VK_SHADER_STAGE_VERTEX_BIT;
+        p3r_fragment |= si.stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    if (p3r_vertex && !p3r_fragment && p3r_empty_fs()) {
+        VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        si.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        si.module = p3r_empty_fs();
+        si.pName = "main";
+        stages.push_back(si);
+    }
+"""
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", depth_only_fs, "executor.cpp: fragment vacio en las pipelines solo de profundidad (crash Mali, P3R)")
+
+def skip_crashing_pipeline(s):
+    if "p3r_pipeline_lewati" in s: return s
+    a = "        created = make_graphics_pipeline(key, modules, inputs, l.pipeline, rp, pipeline_cache_, p);\n"
+    if s.count(a) != 1: return None
+    b = """        static const std::string p3r_dir = [] {
+            const char* d = getenv("NIER_DATA");
+            return std::string(d && *d ? d : "/storage/emulated/0/P3R_Extracted") + "/";
+        }();
+        static std::set<std::string> p3r_skip = [] {
+            std::set<std::string> out;
+            char line[128];
+            const std::string list = p3r_dir + "p3r_pipeline_lewati.txt", pending = p3r_dir + "p3r_pipeline_pending.txt";
+            if (FILE* f = fopen(pending.c_str(), "r")) {  // la ejecución anterior murió creando esta
+                if (fgets(line, sizeof line, f))
+                    if (FILE* o = fopen(list.c_str(), "a")) { fputs(line, o); fclose(o); }
+                fclose(f);
+                unlink(pending.c_str());
+            }
+            if (FILE* f = fopen(list.c_str(), "r")) {
+                while (fgets(line, sizeof line, f)) out.insert(line);
+                fclose(f);
+            }
+            return out;
+        }();
+        char p3r_id[128];
+        snprintf(p3r_id, sizeof p3r_id, "%016llx %016llx %016llx %u\\n", p3r_print(Stage::Vertex), p3r_print(Stage::Geometry),
+                 p3r_print(Stage::Fragment), static_cast<unsigned>(rp_color_count_));
+        if (p3r_skip.count(p3r_id)) {
+            NVN_LOG("pipeline P3R #%d DILEWATI (dulu membuat driver crash): %s", p3r_n, p3r_id);
+            created = VK_ERROR_UNKNOWN;
+        } else {
+            const std::string pending = p3r_dir + "p3r_pipeline_pending.txt";
+            if (FILE* f = fopen(pending.c_str(), "w")) { fputs(p3r_id, f); fclose(f); }
+            created = make_graphics_pipeline(key, modules, inputs, l.pipeline, rp, pipeline_cache_, p);
+            unlink(pending.c_str());
+        }
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", skip_crashing_pipeline, "executor.cpp: saltar la pipeline que tiro el driver la vez anterior (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
