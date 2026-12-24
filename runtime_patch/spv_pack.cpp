@@ -401,8 +401,18 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
         }
     // Texturas e imagenes enlazadas (handle en un uniform buffer del juego): sin recurso no habia descriptor.
     // "type" es el SamplerType del traductor: 1 1D, 3 2D, 4 3D, 5 cubo, 6 buffer | 0x100 array, 0x200 MS, 0x400 sombra.
+    // Los dos shaders de exposicion se quedan como antes (sin recursos enlazados): con ellos el juego se quedaba parado.
+    // Archivo "tanpa_tekstur" en la carpeta de datos = desactivar todo esto sin recompilar.
+    static const bool sin_enlazadas = [] {
+        const char* d = getenv("NIER_DATA");
+        const std::string f = std::string(d && *d ? d : "/storage/emulated/0/P3R_Extracted") + "/tanpa_tekstur";
+        const bool off = access(f.c_str(), F_OK) == 0;
+        NVN_LOG("spv: tekstur terikat %s\n", off ? "MATI (tanpa_tekstur)" : "AKTIF (kecuali 2 shader exposure)");
+        return off;
+    }();
+    const bool exposicion = hash == 0x111ecc79fb5f2642ull || hash == 0x45ebc44bd877c33cull;
     for (const char* list : {"textures", "images"})
-        if (const Val* tl = refl->get(list))
+        if (const Val* tl = sin_enlazadas || exposicion ? nullptr : refl->get(list))
             for (const Val& c : tl->a) {
                 const bool image = list[0] == 'i';
                 const uint32_t type = static_cast<uint32_t>(c.num("type")), base = type & 0xFF, arr = (type >> 8) & 1;
