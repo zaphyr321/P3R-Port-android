@@ -450,6 +450,40 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
         t.color_outputs = static_cast<uint32_t>(mask(io->get("color")));
         t.nvn2_support_ubo = io->num("support") != 0;
     }
+    {   // El JSON puede no cuadrar con el SPIR-V (zips editados a mano): un atributo o binding que el shader usa y el
+        // pipeline no declara tira el driver Mali. Las entradas del vertex se toman del SPIR-V y se avisa de la diferencia.
+        const std::vector<uint32_t>& w = t.spirv;
+        std::unordered_map<uint32_t, uint32_t> loc, bind, set, storage;
+        for (size_t i = 5; i < w.size();) {
+            const uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+            if (!len || i + len > w.size()) break;
+            if (op == 71 && len >= 4) {  // OpDecorate
+                if (w[i + 2] == 30) loc[w[i + 1]] = w[i + 3];
+                if (w[i + 2] == 33) bind[w[i + 1]] = w[i + 3];
+                if (w[i + 2] == 34) set[w[i + 1]] = w[i + 3];
+            }
+            if (op == 59 && len >= 4) storage[w[i + 2]] = w[i + 3];  // OpVariable
+            i += len;
+        }
+        static int avisos = 0;
+        if (t.stage == nvnshader::Stage::Vertex) {
+            uint64_t m = 0;
+            for (const auto& [id, l] : loc)
+                if (l < 64 && storage.count(id) && storage[id] == 1) m |= 1ull << l;  // Input
+            if ((m | t.input_generics) != t.input_generics && avisos++ < 60)
+                NVN_LOG("spv: %016llx JSON io.in 0x%llx pero el SPIR-V usa 0x%llx; se usan las del SPIR-V\n",
+                        static_cast<unsigned long long>(hash), static_cast<unsigned long long>(t.input_generics),
+                        static_cast<unsigned long long>(m));
+            t.input_generics |= m;
+        }
+        for (const auto& [id, n] : bind) {
+            if (!set.count(id) || set[id] != 0) continue;
+            bool found = false;
+            for (const Resource& r : t.resources) found = found || (r.set == 0 && r.binding == n);
+            if (!found && avisos++ < 60)
+                NVN_LOG("spv: %016llx usa el binding %u (set 0) que su JSON no declara\n", static_cast<unsigned long long>(hash), n);
+        }
+    }
     {   // bindings únicos entre etapas (ver bump_set0_bindings)
         uint32_t idx = 0;
         switch (t.stage) {
