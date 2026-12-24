@@ -129,6 +129,10 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
         refl["sbufs"].append({"binding": nb, "slot": len(refl["sbufs"]), "cb_slot": 0, "cb_offset": o // 4,
                               "flags": 1 if o in b.ssbos_written else 0})  # fmt: skip
         nb += 1
+    for n, o in b.gbases:  # cb_slot != 0: the address is read from the game's constant buffer n at byte o
+        head.append(f"layout(std430, binding = {nb}) readonly buffer GB{n}_{o:x} {{ uint d[]; }} gb{n}_{o:x};")
+        refl["sbufs"].append({"binding": nb, "slot": len(refl["sbufs"]), "cb_slot": n, "cb_offset": o // 4, "flags": 0})
+        nb += 1
     for (bank, idx), t in sorted(b.textures.items()):
         head.append(f"layout(binding = {nb}) uniform {t} t{bank}_{idx};")
         refl["textures"].append({"binding": nb, "type": sampler_type(t), "format": "Unknown", "cbuf_slot": bank,

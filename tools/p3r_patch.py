@@ -1964,3 +1964,53 @@ def nvn2_c1_orig_cpp(s):
     s = s.replace('puntero %#llx, %u bytes (control[0x700] u64, tamano en control[0x3c])', 'direccion %#llx = codigo original + control[0x40], %u bytes (control[0x3c])')
     return s
 edit("runtime/src/nnsdk/nvn/program.cpp", nvn2_c1_orig_cpp, "program.cpp: c1 NVN2 = codigo original + control[0x40] (P3R)")
+
+def nvn2_cb_pointer(s):
+    if "p3r_ptr_range" in s: return s
+    fn = """            auto p3r_ptr_range = [&](int st, const Resource& rr) -> BufferRange {
+                // P3R: SSBO cuya direccion esta en un uniform buffer del juego (cb_slot = banco, p.ej. c16+0x40)
+                BufferRange out{};
+                const int ui = static_cast<int>(rr.cbuf_index) - static_cast<int>(kUniformBankBase);
+                if (ui < 0 || ui >= kMaxUniforms) return out;
+                const BufferRange& u = st_.bindings[st].uniforms[ui];
+                uint64_t ptr = 0, start = 0, psize = 0;
+                const bool ok = u.address && (!u.size || u.size >= rr.cbuf_offset + 8) &&
+                                safe_read(&ptr, reinterpret_cast<const void*>(u.address + rr.cbuf_offset), 8) && ptr &&
+                                pool_range(ptr, &start, &psize);
+                if (ok) {
+                    out.address = ptr;
+                    out.size = std::min<uint64_t>(start + psize - ptr, 1u << 20) & ~uint64_t{3};
+                }
+                static int logged = 0;
+                if (nvn::first_times(logged, 16))
+                    NVN_LOG("puntero P3R c%u+0x%x = %#llx -> %s (%llu bytes)\\n", rr.cbuf_index, rr.cbuf_offset,
+                            static_cast<unsigned long long>(ptr), ok ? "enlazado" : "SIN POOL",
+                            static_cast<unsigned long long>(out.size));
+                return out;
+            };
+"""
+    # 1) antes del pase: espejo de estos buffers, como los SSBO de c0
+    a = """            if (r.kind != Resource::StorageBuffer || r.is_written || r.cbuf_index != 0 || r.cbuf_offset < base ||
+                r.cbuf_offset >= base + 16 * kMaxStorage)
+                continue;
+            const BufferRange& range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            VkDeviceSize off = 0;"""
+    b = fn + """            const bool p3r = st_.stages[s]->shader.nvn2 && r.kind == Resource::StorageBuffer && r.cbuf_index != 0 &&
+                             r.cbuf_index != nvnshader::kXfbBank;
+            if (!p3r && (r.kind != Resource::StorageBuffer || r.is_written || r.cbuf_index != 0 || r.cbuf_offset < base ||
+                         r.cbuf_offset >= base + 16 * kMaxStorage))
+                continue;
+            const BufferRange range = p3r ? p3r_ptr_range(s, r) : st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            VkDeviceSize off = 0;"""
+    if s.count(a) != 1: return None
+    s = s.replace(a, b, 1)
+    # 2) al escribir los descriptores
+    a2 = """                if (r.cbuf_index == nvnshader::kXfbBank) range = xfb_range_;  // transform feedback emulado (setup_xfb)
+                if (r.is_written && range.address) {"""
+    b2 = """                if (r.cbuf_index == nvnshader::kXfbBank) range = xfb_range_;  // transform feedback emulado (setup_xfb)
+""" + fn.replace("\n            ", "\n                ") + """                if (st_.stages[s]->shader.nvn2 && r.cbuf_index != 0 && r.cbuf_index != nvnshader::kXfbBank)
+                    range = p3r_ptr_range(s, r);
+                if (r.is_written && range.address) {"""
+    if s.count(a2) != 1: return None
+    return s.replace(a2, b2, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", nvn2_cb_pointer, "executor.cpp: SSBO con la direccion en un uniform buffer (c16+0x40, P3R)")

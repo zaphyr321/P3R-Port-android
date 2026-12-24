@@ -89,6 +89,8 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
         self.nvn2_img_types: set[str] = set()
         self.uses_raw_ptr = False  # (handle bank, handle index) -> GLSL sampler type
         self.uses_ldsm = self.uses_hmma = self.uses_movm = False  # LDSM_FN, HMMA_FN, MOVM_FN in the head
+        self.cb_bases: set[tuple[int, int]] = set()  # (bank, byte) of 64-bit addresses ULDC.64 reads outside bank 0
+        self.gbases: list[tuple[int, int]] = []  # those gld searches: each one a storage buffer the runtime binds
         self.gsearch_load = self.gsearch_store = False  # global_search used: gld/gst go into the head
 
     # ---- operands

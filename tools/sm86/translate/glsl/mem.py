@@ -129,6 +129,8 @@ class MemOps:
             out.append(f"ur{n + k} = {self.const(bank, addr + 4 * k, spec=not (size == 2 and bank == 0))};")
         if size == 2 and bank == 0:
             self.ur_ssbo[n] = addr  # a storage buffer address: the driver keeps one per binding in bank 0
+        elif size == 2:
+            self.cb_bases.add((bank, addr))  # maybe a pointer the game keeps in its own buffer (NVN2: c16+0x40)
         return " ".join(out)
 
     # ---- global memory as storage buffers
@@ -258,18 +260,24 @@ class MemOps:
         into when gst is used. No buffer at all: nothing to search."""
         if not (self.gsearch_load or self.gsearch_store):
             return []
-        if not self.ssbos:
+        # Pointers from the game's own constant buffers (P3R's per-instance matrices through c16+0x40): a graphics
+        # program that only loads gets one storage buffer per pointer, bound by the runtime from the pointer's value,
+        # instead of buffer_reference (the device has no bufferDeviceAddress).
+        if self.cb_bases and not self.gsearch_store and self.stage != "cs":
+            self.gbases = sorted(self.cb_bases)
+        if not self.ssbos and not self.gbases:
             self.uses_raw_ptr = True; return (["uint gld(uint lo, uint hi, uint k) { uint c, a0 = uaddCarry(lo, k * 4u, c), a1 = hi + c; return (a0 == 0u && a1 == 0u) ? 0u : U32Ptr(uvec2(a0, a1)).d[0]; }"] if self.gsearch_load else []) + (["void gst(uint lo, uint hi, uint k, uint v) { uint c, a0 = uaddCarry(lo, k * 4u, c), a1 = hi + c; if (a0 != 0u || a1 != 0u) U32Ptr(uvec2(a0, a1)).d[0] = v; }"] if self.gsearch_store else [])
         if self.gsearch_store:
             self.ssbos_written |= self.ssbos
         find = []
-        for k, o in enumerate(sorted(self.ssbos)):
-            lo, hi = self.const(0, o, spec=False), self.const(0, o + 4, spec=False)
-            find.append(f"    r = usubBorrow(lo, {lo}, b); if (hi - {hi} - b == 0u && r < uint(sb{o:x}.d.length()) * 4u "
+        bufs = [(f"sb{o:x}", 0, o) for o in sorted(self.ssbos)] + [(f"gb{n}_{o:x}", n, o) for n, o in self.gbases]
+        for k, (name, bank, o) in enumerate(bufs):
+            lo, hi = self.const(bank, o, spec=False), self.const(bank, o + 4, spec=False)
+            find.append(f"    r = usubBorrow(lo, {lo}, b); if (hi - {hi} - b == 0u && r < uint({name}.d.length()) * 4u "
                         f"&& r < w) {{ w = r; s = {k}; }}")  # fmt: skip
         head = ["uint gfind(uint lo, uint hi, out int s) {", "    uint w = 0xffffffffu, r, b; s = -1;", *find,
                 "    return w;", "}"]  # fmt: skip
-        pick = " else ".join(f"if (s == {k}) {{X(sb{o:x})}}" for k, o in enumerate(sorted(self.ssbos)))
+        pick = " else ".join(f"if (s == {k}) {{X({name})}}" for k, (name, _, _) in enumerate(bufs))
         out = head
         if self.gsearch_load:
             ld = pick.replace("{X(", "v = ").replace(")}", ".d[(w >> 2) + k];")
