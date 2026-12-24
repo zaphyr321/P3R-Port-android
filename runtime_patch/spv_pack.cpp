@@ -476,6 +476,23 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
                         static_cast<unsigned long long>(m));
             t.input_generics |= m;
         }
+        if (!root.get("io")) {  // JSON sin "io" (traducciones antiguas): máscaras y UBO Support salen del SPIR-V
+            uint64_t out = 0;
+            for (const auto& [id, l] : loc)
+                if (l < 64 && storage.count(id) && storage[id] == 3) out |= 1ull << l;  // Output
+            if (t.stage == nvnshader::Stage::Fragment) t.color_outputs = static_cast<uint32_t>(out);
+            else t.output_generics = out;
+            for (const auto& [id, n] : bind)
+                if (n == 0 && set.count(id) && set[id] == 0 && storage.count(id) && storage[id] == 2) {  // Uniform
+                    Resource r{};
+                    r.kind = Resource::UniformBuffer;
+                    r.binding = 0;
+                    r.cbuf_index = 17;
+                    t.resources.push_back(r);
+                    t.nvn2_support_ubo = true;
+                    break;
+                }
+        }
         for (const auto& [id, n] : bind) {
             if (!set.count(id) || set[id] != 0) continue;
             bool found = false;
