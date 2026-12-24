@@ -2123,7 +2123,7 @@ def skip_crashing_pipeline(s):
         static std::set<std::string> p3r_skip = [] {
             std::set<std::string> out;
             char line[128];
-            const std::string list = p3r_dir + "p3r_pipeline_lewati.txt", pending = p3r_dir + "p3r_pipeline_pending.txt";
+            const std::string list = p3r_dir + "p3r_pipeline_lewati2.txt", pending = p3r_dir + "p3r_pipeline_pending2.txt";
             if (FILE* f = fopen(pending.c_str(), "r")) {  // la ejecución anterior murió creando esta
                 if (fgets(line, sizeof line, f))
                     if (FILE* o = fopen(list.c_str(), "a")) { fputs(line, o); fclose(o); }
@@ -2143,7 +2143,7 @@ def skip_crashing_pipeline(s):
             NVN_LOG("pipeline P3R #%d DILEWATI (dulu membuat driver crash): %s", p3r_n, p3r_id);
             created = VK_ERROR_UNKNOWN;
         } else {
-            const std::string pending = p3r_dir + "p3r_pipeline_pending.txt";
+            const std::string pending = p3r_dir + "p3r_pipeline_pending2.txt";
             if (FILE* f = fopen(pending.c_str(), "w")) { fputs(p3r_id, f); fclose(f); }
             created = make_graphics_pipeline(key, modules, inputs, l.pipeline, rp, pipeline_cache_, p);
             unlink(pending.c_str());

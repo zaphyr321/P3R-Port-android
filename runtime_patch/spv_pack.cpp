@@ -347,6 +347,50 @@ static void bump_set0_bindings(std::vector<uint32_t>& w, uint32_t add) {
     }
 }
 
+// El compilador de Mali (driver del sistema) cae con SIGSEGV en los vertex shaders que escriben gl_ClipDistance (los de la
+// escena 3D y los de profundidad). Se quitan esas escrituras y la capacidad: queda como los demás shaders.
+static bool strip_clip_distance(std::vector<uint32_t>& w) {
+    std::unordered_map<uint32_t, uint32_t> member, constant;  // tipo de bloque -> miembro ClipDistance; id -> valor
+    std::unordered_map<uint32_t, uint32_t> pointee, var_type;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        if (!len || i + len > w.size()) return false;
+        if (op == 72 && len >= 5 && w[i + 3] == 11 && w[i + 4] == 3) member[w[i + 1]] = w[i + 2];  // BuiltIn ClipDistance
+        if (op == 43 && len >= 4) constant[w[i + 2]] = w[i + 3];
+        if (op == 32 && len >= 4) pointee[w[i + 1]] = w[i + 3];  // OpTypePointer
+        if (op == 59 && len >= 4) var_type[w[i + 2]] = w[i + 1];  // OpVariable
+        i += len;
+    }
+    if (member.empty()) return false;
+    std::unordered_map<uint32_t, bool> chains;
+    std::vector<uint32_t> out(w.begin(), w.begin() + 5);
+    bool stored = false;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, len = w[i] >> 16;
+        bool drop = false;
+        if ((op == 65 || op == 66) && len >= 5) {  // OpAccessChain
+            auto v = var_type.find(w[i + 3]);
+            if (v != var_type.end()) {
+                auto m = member.find(pointee[v->second]);
+                auto c = constant.find(w[i + 4]);
+                if (m != member.end() && c != constant.end() && c->second == m->second) drop = chains[w[i + 2]] = true;
+            }
+        }
+        if (op == 62 && len >= 3 && chains.count(w[i + 1])) drop = stored = true;  // OpStore
+        if (!drop) out.insert(out.end(), w.begin() + i, w.begin() + i + len);
+        i += len;
+    }
+    if (!stored) return false;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t op = out[i] & 0xFFFF, len = out[i] >> 16;
+        if (op != 17) break;
+        if (out[i + 1] == 32) out.erase(out.begin() + i, out.begin() + i + len);  // OpCapability ClipDistance
+        else i += len;
+    }
+    w.swap(out);
+    return true;
+}
+
 static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std::vector<uint8_t>& js, nvnshader::Translated& t, std::string* error) {
     Val root;
     Parser ps{reinterpret_cast<const char*>(js.data()), reinterpret_cast<const char*>(js.data()) + js.size()};
@@ -374,6 +418,10 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
             if (op != 17 && op != 10 && op != 11) break;  // las capacidades van primero
             w += len;
         }
+    }
+    if (t.stage == nvnshader::Stage::Vertex && strip_clip_distance(t.spirv)) {
+        static int quitados = 0;
+        if (quitados++ < 20) NVN_LOG("spv: %016llx sin gl_ClipDistance (crash Mali)\n", static_cast<unsigned long long>(hash));
     }
     t.nvn2 = true;
     t.nvn2_bindless = refl->num("nvn2_bindless") != 0;
