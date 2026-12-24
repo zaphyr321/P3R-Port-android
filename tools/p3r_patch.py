@@ -2014,3 +2014,59 @@ def nvn2_cb_pointer(s):
     if s.count(a2) != 1: return None
     return s.replace(a2, b2, 1)
 edit("runtime/src/nnsdk/nvn/executor.cpp", nvn2_cb_pointer, "executor.cpp: SSBO con la direccion en un uniform buffer (c16+0x40, P3R)")
+
+def crash_diag_pipeline(s):
+    if "crea pipeline P3R" in s: return s
+    a = """    VkResult created;
+    {
+        LoadTimer timer(*this, kLdPipeline);
+        std::shared_lock cache_lock(pipeline_cache_lock_);
+        created = make_graphics_pipeline(key, modules, inputs, l.pipeline, rp, pipeline_cache_, p);
+    }
+"""
+    if s.count(a) != 1: return None
+    b = """    // Crash en el compilador de Mali: la ultima linea "crea" sin su "creada" dice que shaders fueron
+    static int p3r_np = 0;
+    const int p3r_n = ++p3r_np;
+    auto p3r_print = [&](Stage st) {
+        const ProgramStage* ps = st_.stages[static_cast<int>(st)];
+        return static_cast<unsigned long long>(ps ? ps->print : 0);
+    };
+    if (p3r_n <= 3000)
+        NVN_LOG("crea pipeline P3R #%d vs %016llx gs %016llx ps %016llx, %u colores%s\\n", p3r_n, p3r_print(Stage::Vertex),
+                p3r_print(Stage::Geometry), p3r_print(Stage::Fragment), rp_color_count_, rp_depth_ != VK_FORMAT_UNDEFINED ? " +z" : "");
+""" + a + """    if (p3r_n <= 3000) NVN_LOG("creada pipeline P3R #%d (%d)\\n", p3r_n, static_cast<int>(created));
+"""
+    s = s.replace(a, b, 1)
+    a2 = """            std::shared_lock cache_lock(pipeline_cache_lock_);
+            r = make_graphics_pipeline(job.rec.key, modules, job.inputs, job.layout, job.rp, pipeline_cache_, p);
+"""
+    if s.count(a2) != 1: return None
+    b2 = """            std::shared_lock cache_lock(pipeline_cache_lock_);
+            static std::atomic<int> p3r_bg{0};
+            const int p3r_b = ++p3r_bg;
+            if (p3r_b <= 1000) NVN_LOG("crea pipeline P3R en 2o plano #%d\\n", p3r_b);
+            r = make_graphics_pipeline(job.rec.key, modules, job.inputs, job.layout, job.rp, pipeline_cache_, p);
+            if (p3r_b <= 1000) NVN_LOG("creada pipeline P3R en 2o plano #%d (%d)\\n", p3r_b, static_cast<int>(r));
+"""
+    return s.replace(a2, b2, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", crash_diag_pipeline, "executor.cpp: log antes y despues de crear cada pipeline (crash Mali, P3R)")
+
+def crash_diag_draw(s):
+    if "draw G P3R" in s: return s
+    a = "    VkPipeline p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);\n"
+    if s.count(a) != 1: return None
+    b = a + """    if (rp_color_count_ >= 6) {  // primeros draws de la escena 3D (G-buffer), donde cae el driver
+        static int p3r_g = 0;
+        if (++p3r_g <= 300) {
+            const ProgramStage* pv = st_.stages[static_cast<int>(Stage::Vertex)];
+            const ProgramStage* pf = st_.stages[static_cast<int>(Stage::Fragment)];
+            NVN_LOG("draw G P3R #%d vs %016llx ps %016llx count %d instancias %d indices %d indirecto %d pipeline %s\\n", p3r_g,
+                    static_cast<unsigned long long>(pv ? pv->print : 0), static_cast<unsigned long long>(pf ? pf->print : 0),
+                    static_cast<int>(d.count), static_cast<int>(d.instances), static_cast<int>(d.index_type),
+                    static_cast<int>(d.indirect != 0), p ? "si" : "no");
+        }
+    }
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", crash_diag_draw, "executor.cpp: log de los draws del G-buffer (crash Mali, P3R)")
