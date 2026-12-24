@@ -286,9 +286,14 @@ class TexOps:
         scr_handle = None
         if not i.has("bank5") and not i.has("URc"):
             scr_handle = (b + 1 if (b != RZ and (len(g0) + len(g1)) >= 2) else b) if i.sym("scr") == "SCR" else (b + len(g1) if b != RZ else RZ)
+        # A bound 1D texture read with texelFetch at lod 0 is a buffer texture (UE4's manual vertex fetch: position,
+        # tangent and texcoord SRVs); SASS says 1D for both, and the descriptor the game binds is a buffer.
+        texbuf = name == "1D" and i.has("bank5") and lod != "LL" and not ms
+        if texbuf:
+            name = "Buffer"
         t, _ = self._tex_expr(i, f"sampler{name}", scr_handle)
         lv = f"int({reg(regs['ms' if ms else 'lod'])})" if ms or lod == "LL" else "0"
-        call = f"texelFetch({t}, {vec}, {lv})"
+        call = f"texelFetch({t}, {vec})" if texbuf else f"texelFetch({t}, {vec}, {lv})"
         outs = self.tex_outs(i)
         return f"{{ vec4 tv = {call}; {' '.join(outs)} }}" if outs else ""
 

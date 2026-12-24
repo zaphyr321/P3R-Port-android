@@ -399,6 +399,25 @@ static bool fill_core(uint64_t hash, const std::vector<uint8_t>& spv, const std:
             r.is_written = (static_cast<uint32_t>(c.num("flags")) & 1) != 0;
             t.resources.push_back(r);
         }
+    // Texturas e imagenes enlazadas (handle en un uniform buffer del juego): sin recurso no habia descriptor.
+    // "type" es el SamplerType del traductor: 1 1D, 3 2D, 4 3D, 5 cubo, 6 buffer | 0x100 array, 0x200 MS, 0x400 sombra.
+    for (const char* list : {"textures", "images"})
+        if (const Val* tl = refl->get(list))
+            for (const Val& c : tl->a) {
+                const bool image = list[0] == 'i';
+                const uint32_t type = static_cast<uint32_t>(c.num("type")), base = type & 0xFF, arr = (type >> 8) & 1;
+                Resource r{};
+                r.kind = base == 6 ? (image ? Resource::ImageBuffer : Resource::TextureBuffer)
+                                   : (image ? Resource::Image : Resource::Texture);
+                r.binding = static_cast<uint32_t>(c.num("binding"));
+                r.cbuf_index = static_cast<uint32_t>(c.num("cbuf_slot"));
+                r.cbuf_offset = static_cast<uint32_t>(c.num("handle")) * 4;
+                r.texture_type = base == 3 ? 2 + arr : base == 4 ? 4 : base == 5 ? 5 + arr : arr;
+                r.is_depth = (type & 0x400) != 0;
+                r.is_integer = image && static_cast<uint32_t>(c.num("flags")) == 0 && c.get("format") && c.get("format")->s == "R32Uint";
+                r.is_written = image;
+                t.resources.push_back(r);
+            }
     if (const Val* io0 = root.get("io"); io0 && io0->num("support") != 0) {  // UBO "Support" del traductor (binding 0 del set 0)
         Resource r{};
         r.kind = Resource::UniformBuffer;
