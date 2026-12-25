@@ -2153,3 +2153,60 @@ def skip_crashing_pipeline(s):
 edit("runtime/src/nnsdk/nvn/executor.cpp", skip_crashing_pipeline, "executor.cpp: saltar la pipeline que tiro el driver la vez anterior (P3R)")
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+# Diagnostico: que draws se saltan (una vez por combinacion de shaders) y cuanta memoria usa el proceso.
+def log_skipped_draws(s):
+    if "draw dilewati" in s: return s
+    a = "    const uint64_t p3r_sk0 = skipped_draws_;\n"
+    if s.count(a) != 1: return None
+    b = a + """    struct P3rSkipLog {
+        std::function<void()> f;
+        ~P3rSkipLog() { f(); }
+    } p3r_skip_log{[&] {
+        if (skipped_draws_ == p3r_sk0) return;
+        static std::set<std::string> seen;
+        if (seen.size() >= 300) return;
+        std::string id;
+        const Stage kinds[] = {Stage::Vertex, Stage::Geometry, Stage::Fragment};
+        const char* names[] = {"vs", "gs", "ps"};
+        for (int k = 0; k < 3; k++) {
+            const ProgramStage* p = st_.stages[static_cast<int>(kinds[k])];
+            char t[48];
+            snprintf(t, sizeof t, " %s=%016llx%s", names[k], p ? static_cast<unsigned long long>(p->print) : 0ull,
+                     p && !p->module ? "(tanpa modul)" : "");
+            id += t;
+        }
+        if (seen.insert(id).second)
+            NVN_LOG("draw dilewati (frame %llu, %d warna):%s\\n", static_cast<unsigned long long>(frame_),
+                    static_cast<int>(st_.rt.count), id.c_str());
+    }};
+"""
+    return s.replace(a, b, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", log_skipped_draws, "executor.cpp: apuntar que draws se saltan (P3R)")
+
+def log_process_memory(s):
+    if "memori proses" in s: return s
+    a = '        if (slowest_ns) NVN_LOG("ritmo: el env'
+    i = s.find(a)
+    if i < 0 or s.count(a) != 1: return None
+    b = """        {
+            long rss = 0, swap = 0, avail = 0;
+            char line[128];
+            if (FILE* f = fopen("/proc/self/status", "r")) {
+                while (fgets(line, sizeof line, f)) {
+                    sscanf(line, "VmRSS: %ld", &rss);
+                    sscanf(line, "VmSwap: %ld", &swap);
+                }
+                fclose(f);
+            }
+            if (FILE* f = fopen("/proc/meminfo", "r")) {
+                while (fgets(line, sizeof line, f)) sscanf(line, "MemAvailable: %ld", &avail);
+                fclose(f);
+            }
+            NVN_LOG("memori proses: RAM %ld MB, swap %ld MB, sisa di HP %ld MB\\n", rss / 1024, swap / 1024, avail / 1024);
+        }
+"""
+    return s[:i] + b + s[i:]
+edit("runtime/src/nnsdk/nvn/window.cpp", log_process_memory, "window.cpp: memoria del proceso junto al ritmo (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
