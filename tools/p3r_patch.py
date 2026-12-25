@@ -2273,3 +2273,37 @@ def texture_skip(s):
 edit("runtime/src/nnsdk/nvn/executor.cpp", texture_skip, "executor.cpp: texturas BC grandes sin el mip mayor (P3R)")
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+# Diagnostico de RAM: que texturas ocupan la memoria (creadas, por formato y tamano), junto a "imagenes creadas".
+def log_texture_breakdown(s):
+    if "rincian tekstur" in s: return s
+    a = "    if (++allocations_ % 500 == 0)\n"
+    if s.count(a) != 1: return None
+    b = """    {
+        static std::map<std::string, std::pair<int, uint64_t>> made;
+        char key[96];
+        snprintf(key, sizeof key, "fmt 0x%x %dx%d lapis %u mip %u%s", t.desc.format, t.desc.width, t.desc.height, t.layers,
+                 ii.mipLevels, f->bc ? " BC" : "");
+        auto& e = made[key];
+        e.first++;
+        e.second += req.size;
+        if ((allocations_ + 1) % 250 == 0) {
+            std::vector<std::pair<uint64_t, std::string>> top;
+            uint64_t bc = 0, total = 0;
+            for (const auto& [k, v] : made) {
+                top.emplace_back(v.second, k + " x" + std::to_string(v.first));
+                total += v.second;
+                if (k.find(" BC") != std::string::npos) bc += v.second;
+            }
+            std::sort(top.rbegin(), top.rend());
+            NVN_LOG("rincian tekstur (dibuat): total %llu MB, dari BC %llu MB\\n", static_cast<unsigned long long>(total >> 20),
+                    static_cast<unsigned long long>(bc >> 20));
+            for (size_t k = 0; k < top.size() && k < 12; k++)
+                NVN_LOG("rincian tekstur: %llu MB %s\\n", static_cast<unsigned long long>(top[k].first >> 20), top[k].second.c_str());
+        }
+    }
+"""
+    return s.replace(a, b + a, 1)
+edit("runtime/src/nnsdk/nvn/executor.cpp", log_texture_breakdown, "executor.cpp: rincian memoria de texturas (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
