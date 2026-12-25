@@ -2307,3 +2307,134 @@ def log_texture_breakdown(s):
 edit("runtime/src/nnsdk/nvn/executor.cpp", log_texture_breakdown, "executor.cpp: rincian memoria de texturas (P3R)")
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+# Las BC grandes de UN solo nivel (la mayoria de la memoria: 55 de 2048x2048 = 900 MB) se crean a la mitad y se reducen
+# al subirlas. <datos>/tekstur_penuh lo desactiva.
+def texture_half_field(s):
+    if "uint8_t shrink = 0;" in s: return s
+    a = "    uint8_t scale = 1;\n"
+    return rep(s, a, a + "    uint8_t shrink = 0;  // imagen a 1/2^shrink del tamano del juego (BC de un nivel, P3R)\n")
+edit("runtime/src/nnsdk/nvn/objects.h", texture_half_field, "objects.h: Texture::shrink")
+
+def texture_half(s):
+    if "t.shrink" in s: return s
+    def step(a, b):
+        nonlocal s
+        r = rep(s, a, b) if s is not None else None
+        if r is None: print("texture_half: no encaja:", a.strip()[:80])
+        s = r
+    a = "    ii.mipLevels = std::max(t.desc.levels, 1);\n"
+    step(a, a + """    t.shrink = 0;
+    if (f->bc && (target == kTarget2D || target == kTarget2DArray) && t.desc.levels <= 1 && t.desc.samples <= 1 &&
+        std::max(t.desc.width, t.desc.height) >= 1024 && !NVN_FLAG("tekstur_penuh")) {
+        t.shrink = 1;
+        ii.extent.width = std::max(ii.extent.width >> 1, 1u);
+        ii.extent.height = std::max(ii.extent.height >> 1, 1u);
+        static int halved = 0;
+        if (++halved == 1 || halved % 50 == 0) NVN_LOG("hemat RAM: %d tekstur BC satu mip diperkecil setengah\\n", halved);
+    }
+""")
+    # reduccion 2x (media en RGBA8, muestreo del texel superior izquierdo en el resto)
+    a = "void Executor::upload(Texture& t) {\n"
+    i = s.find("// Sube los texels que el juego dejó") if s is not None else -1
+    if i < 0: i = s.find(a) if s is not None else -1
+    if i < 0: return None
+    s = s[:i] + """static void p3r_half(const uint8_t* src, size_t w, size_t h, size_t bpp, bool average, uint8_t* dst) {
+    const size_t dw = std::max<size_t>(w / 2, 1), dh = std::max<size_t>(h / 2, 1);
+    for (size_t y = 0; y < dh; y++) {
+        const uint8_t* r0 = src + y * 2 * w * bpp;
+        const uint8_t* r1 = r0 + (h > 1 ? w * bpp : 0);
+        uint8_t* out = dst + y * dw * bpp;
+        for (size_t x = 0; x < dw; x++) {
+            const size_t p = x * 2 * bpp, q = p + (w > 1 ? bpp : 0);
+            if (average)
+                for (size_t k = 0; k < bpp; k++) out[x * bpp + k] = static_cast<uint8_t>((r0[p + k] + r0[q + k] + r1[p + k] + r1[q + k] + 2) / 4);
+            else
+                memcpy(out + x * bpp, r0 + p, bpp);
+        }
+    }
+}
+
+""" + s[i:]
+    # subida completa
+    a = """                if (decoded_size > kStagingChunk) {
+                    NVN_LOG("nivel BC de %zu bytes decodificado: no cabe en el staging\\n", decoded_size);
+                    continue;
+                }
+                copy_from = staging_->alloc(decoded_size, 16);
+                if (!copy_from.data) return;
+                bc_decode_blocks(bc, a.data, lv.width_blocks, lv.height_blocks, std::max(lv.depth, 1u), copy_from.data);
+            }
+"""
+    step(a, """                const size_t out_size = t.shrink ? decoded_size / 4 : decoded_size;
+                if (out_size > kStagingChunk) {
+                    NVN_LOG("nivel BC de %zu bytes decodificado: no cabe en el staging\\n", out_size);
+                    continue;
+                }
+                copy_from = staging_->alloc(out_size, 16);
+                if (!copy_from.data) return;
+                if (t.shrink) {
+                    std::vector<uint8_t> full(decoded_size);
+                    bc_decode_blocks(bc, a.data, lv.width_blocks, lv.height_blocks, std::max(lv.depth, 1u), full.data());
+                    p3r_half(full.data(), size_t{lv.width_blocks} * L.block_w, size_t{lv.height_blocks} * L.block_h,
+                             bc_texel_bytes(bc), bc_texel_bytes(bc) == 4, copy_from.data);
+                } else {
+                    bc_decode_blocks(bc, a.data, lv.width_blocks, lv.height_blocks, std::max(lv.depth, 1u), copy_from.data);
+                }
+            }
+""")
+    step("""            r.bufferRowLength = lv.width_blocks * L.block_w;
+            r.bufferImageHeight = lv.height_blocks * L.block_h;
+""", """            r.bufferRowLength = (lv.width_blocks * L.block_w) >> t.shrink;
+            r.bufferImageHeight = (lv.height_blocks * L.block_h) >> t.shrink;
+""")
+    step("""            r.imageExtent = {lv.width, lv.height, std::max(lv.depth, 1u)};
+            regions.emplace_back""", """            r.imageExtent = {std::max(lv.width >> t.shrink, 1u), std::max(lv.height >> t.shrink, 1u), std::max(lv.depth, 1u)};
+            regions.emplace_back""")
+    # escrituras sueltas (WriteTexels)
+    a = """                if (decoded_size > kStagingChunk) continue;
+                copy_from = staging_->alloc(decoded_size, 16);
+                if (!copy_from.data) return true;
+                bc_decode_blocks(bc, a.data, w.box.width, w.box.height, w.box.depth, copy_from.data);
+            }
+"""
+    step(a, """                const size_t out_size = t.shrink ? decoded_size / 4 : decoded_size;
+                if (out_size > kStagingChunk) continue;
+                copy_from = staging_->alloc(out_size, 16);
+                if (!copy_from.data) return true;
+                if (t.shrink) {
+                    std::vector<uint8_t> full(decoded_size);
+                    bc_decode_blocks(bc, a.data, w.box.width, w.box.height, w.box.depth, full.data());
+                    p3r_half(full.data(), size_t{w.box.width} * L.block_w, size_t{w.box.height} * L.block_h * w.box.depth,
+                             bc_texel_bytes(bc), bc_texel_bytes(bc) == 4, copy_from.data);
+                } else {
+                    bc_decode_blocks(bc, a.data, w.box.width, w.box.height, w.box.depth, copy_from.data);
+                }
+            }
+""")
+    step("""            r.bufferRowLength = w.box.width * L.block_w;
+            r.bufferImageHeight = w.box.height * L.block_h;
+""", """            r.bufferRowLength = (w.box.width * L.block_w) >> t.shrink;
+            r.bufferImageHeight = (w.box.height * L.block_h) >> t.shrink;
+""")
+    a = "            note_gpu_work();\n            if (r.imageExtent.width && r.imageExtent.height)\n"
+    step(a, """            if (t.shrink) {
+                r.imageOffset.x >>= t.shrink;
+                r.imageOffset.y >>= t.shrink;
+                r.imageExtent.width >>= t.shrink;
+                r.imageExtent.height >>= t.shrink;
+            }
+""" + a)
+    # copias entre texturas y lectura
+    a = "        return out;\n    };\n    if (level(c.src_view) < c.src->skip"
+    step(a, """        out.o0.x >>= t.shrink, out.o1.x >>= t.shrink;
+        out.o0.y >>= t.shrink, out.o1.y >>= t.shrink;
+""" + a)
+    step("bool same_size = c.src_region.width == c.dst_region.width && c.src_region.height == c.dst_region.height;",
+         "bool same_size = c.src_region.width == c.dst_region.width && c.src_region.height == c.dst_region.height &&\n"
+         "                     c.src->shrink == c.dst->shrink;")
+    step("    if (r.level < t.skip) return false;\n", "    if (r.level < t.skip || t.shrink) return false;\n")
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", texture_half, "executor.cpp: BC grandes de un nivel a la mitad (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
