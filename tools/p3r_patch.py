@@ -2438,3 +2438,82 @@ def texture_half(s):
 edit("runtime/src/nnsdk/nvn/executor.cpp", texture_half, "executor.cpp: BC grandes de un nivel a la mitad (P3R)")
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+
+# Diagnostico: rangkuman setiap 60 frame - draw/dispatch yang dilewati (baris alasan di executor.cpp) dan draw yang
+# jalan padahal salah satu shader programnya hilang.
+def skip_report(s):
+    if "rangkuman lewati" in s: return s
+    a = "    uint64_t draws_ = 0, skipped_draws_ = 0, dispatches_ = 0, gpu_dispatches_ = 0;\n"
+    s = rep(s, a, a + """    int p3r_why_ = 0;                       // P3R: baris tempat draw ini dilewati
+    std::string p3r_missing_;               // P3R: shader grafis tanpa modul di program yang terikat
+    uint64_t p3r_missing_cs_ = 0;           // P3R: sama, untuk compute
+    std::map<std::string, uint32_t> p3r_tally_;
+    uint64_t p3r_tally_frame_ = 0;
+""")
+    if s is None: return None
+    # setiap tempat yang melewati draw mencatat barisnya
+    s = re.sub(r"(?m)^([ \t]*)skipped_draws_\+\+;", r"\1p3r_why_ = __LINE__, skipped_draws_++;", s)
+    s = rep(s, "        g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);\n        return;\n    }\n    if (!vs) {",
+            "        g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);\n        p3r_why_ = __LINE__;\n        return;\n    }\n    if (!vs) {")
+    if s is None: return None
+    a = "                if (pending) st_.pending_bits |= static_cast<uint8_t>(v.stages & 0x3f);\n"
+    s = rep(s, a, a + """                if (v.stages & 0x1f) p3r_missing_.clear();
+                if (v.stages & 32) p3r_missing_cs_ = 0;
+                if (v.program)
+                    for (ProgramStage& ps : v.program->stages) {
+                        if (ps.module != VK_NULL_HANDLE) continue;
+                        char t[24];
+                        snprintf(t, sizeof t, " %016llx", static_cast<unsigned long long>(ps.print));
+                        if (v.stages & 0x1f) p3r_missing_ += t;
+                        if (v.stages & 32) p3r_missing_cs_ = ps.print ? ps.print : 1;
+                    }
+""")
+    if s is None: return None
+    i = s.find("    } p3r_skip_log{[&] {\n")
+    j = s.find("    }};\n", i)
+    if i < 0 or j < 0: return None
+    body = """    } p3r_skip_log{[&] {
+        if ((p3r_why_ || !p3r_missing_.empty()) && p3r_tally_.size() < 600) {
+            std::string id = p3r_why_ ? "dilewati L" + std::to_string(p3r_why_) : std::string("jalan tanpa shader");
+            const Stage kinds[] = {Stage::Vertex, Stage::Geometry, Stage::Fragment};
+            const char* names[] = {"vs", "gs", "ps"};
+            for (int k = 0; k < 3; k++) {
+                const ProgramStage* p = st_.stages[static_cast<int>(kinds[k])];
+                char t[32];
+                snprintf(t, sizeof t, " %s=%016llx", names[k], p ? static_cast<unsigned long long>(p->print) : 0ull);
+                id += t;
+            }
+            if (!p3r_missing_.empty()) id += " hilang:" + p3r_missing_;
+            const Texture* c0 = st_.rt.count > 0 ? st_.rt.colors[0] : nullptr;
+            char r[64];
+            snprintf(r, sizeof r, " rt=%ux%u warna=%d", c0 ? c0->desc.width : 0, c0 ? c0->desc.height : 0,
+                     static_cast<int>(st_.rt.count));
+            p3r_tally_[id + r]++;
+        }
+        if (frame_ < p3r_tally_frame_ + 60) return;
+        std::vector<std::pair<uint32_t, std::string>> top;
+        for (const auto& e : p3r_tally_) top.emplace_back(e.second, e.first);
+        std::sort(top.rbegin(), top.rend());
+        NVN_LOG("rangkuman lewati: frame %llu-%llu, %zu jenis\\n", static_cast<unsigned long long>(p3r_tally_frame_),
+                static_cast<unsigned long long>(frame_), top.size());
+        for (size_t k = 0; k < top.size() && k < 60; k++)
+            NVN_LOG("rangkuman lewati:   %u x %s\\n", top[k].first, top[k].second.c_str());
+        p3r_tally_.clear();
+        p3r_tally_frame_ = frame_;
+"""
+    s = s[:i] + body + s[j:]
+    s = rep(s, "    const uint64_t p3r_sk0 = skipped_draws_;\n", "    const uint64_t p3r_sk0 = skipped_draws_;\n    p3r_why_ = 0;\n")
+    if s is None: return None
+    return rep(s, "    ProgramStage* cs = st_.compute;\n    uint32_t x = v.x, y = v.y, z = v.z;\n",
+               """    ProgramStage* cs = st_.compute;
+    if (!cs && p3r_tally_.size() < 600) {
+        char t[64];
+        snprintf(t, sizeof t, "dispatch tanpa compute cs=%016llx", static_cast<unsigned long long>(p3r_missing_cs_));
+        p3r_tally_[t]++;
+    }
+    uint32_t x = v.x, y = v.y, z = v.z;
+""")
+edit("runtime/src/nnsdk/nvn/executor.cpp", skip_report, "executor.cpp: rangkuman draw yang dilewati (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
