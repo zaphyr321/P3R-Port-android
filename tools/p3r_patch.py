@@ -2210,3 +2210,66 @@ def log_process_memory(s):
 edit("runtime/src/nnsdk/nvn/window.cpp", log_process_memory, "window.cpp: memoria del proceso junto al ritmo (P3R)")
 if fail:
     print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
+
+# Ahorro de RAM: en GPU sin BC (Mali) las BC se descomprimen a RGBA (4-8x). Las grandes se crean sin su mip mayor
+# (1/4 de la memoria). <datos>/tekstur_penuh: resolucion completa.
+def rep(s, a, b, n=1):
+    return s.replace(a, b) if s.count(a) == n else None
+
+def texture_skip_field(s):
+    if "uint8_t skip = 0;" in s: return s
+    a = "    uint8_t scale = 1;\n"
+    return rep(s, a, a + "    uint8_t skip = 0;  // mips mayores que la imagen de Vulkan no tiene (ahorro de RAM, P3R)\n")
+edit("runtime/src/nnsdk/nvn/objects.h", texture_skip_field, "objects.h: Texture::skip")
+
+def texture_skip(s):
+    if "t.skip" in s: return s
+    def step(a, b, n=1):
+        nonlocal s
+        r = rep(s, a, b, n) if s is not None else None
+        if r is None: print("texture_skip: no encaja:", a.strip()[:80])
+        s = r
+    # crear la imagen
+    a = "    ii.mipLevels = std::max(t.desc.levels, 1);\n"
+    step(a, a + """    t.skip = 0;
+    if (f->bc && (target == kTarget2D || target == kTarget2DArray || cube) && t.desc.levels > 1 && t.desc.samples <= 1 &&
+        std::max(t.desc.width, t.desc.height) >= 1024 && !NVN_FLAG("tekstur_penuh")) {
+        t.skip = 1;
+        ii.extent.width = std::max(ii.extent.width >> 1, 1u);
+        ii.extent.height = std::max(ii.extent.height >> 1, 1u);
+        ii.mipLevels -= 1;
+        static int skipped = 0;
+        if (++skipped == 1 || skipped % 100 == 0) NVN_LOG("hemat RAM: %d tekstur BC dibuat tanpa mip terbesar\\n", skipped);
+    }
+""")
+    # subida completa
+    a = "            const LevelLayout& lv = L.levels[level];\n            const size_t linear_size"
+    step(a, "            if (level < t.skip) continue;\n" + a)
+    step("r.imageSubresource = {t.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, level, layer, 1};",
+         "r.imageSubresource = {t.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, level - t.skip, layer, 1};")
+    # escrituras sueltas (WriteTexels)
+    step("        if (w.level >= L.levels.size() || w.level >= static_cast<uint32_t>(std::max(t.desc.levels, 1))) continue;\n",
+         "        if (w.level < t.skip || w.level >= L.levels.size() || w.level >= static_cast<uint32_t>(std::max(t.desc.levels, 1))) continue;\n")
+    step("r.imageSubresource = {aspect, w.level, w.layer + k, 1};", "r.imageSubresource = {aspect, w.level - t.skip, w.layer + k, 1};")
+    # vistas
+    a = "    uint32_t base_layer = (v.flags & kViewLayers) ? v.base_layer : 0;\n    uint32_t layers = (v.flags & kViewLayers)"
+    step(a, """    if (t.skip) {
+        const uint32_t end = base_level + levels;
+        base_level = base_level > t.skip ? base_level - t.skip : 0;
+        levels = end > t.skip + base_level ? end - t.skip - base_level : 1;
+    }
+""" + a)
+    # copias entre texturas (streaming de mips)
+    step("Box out{{t.aspect, level(v), layer(v), 1},", "Box out{{t.aspect, level(v) >= t.skip ? level(v) - t.skip : 0, layer(v), 1},")
+    a = "    const Box sb = box(*c.src, c.src_view, c.src_region), db = box(*c.dst, c.dst_view, c.dst_region);\n"
+    step(a, "    if (level(c.src_view) < c.src->skip || level(c.dst_view) < c.dst->skip) return;  // mip que no existe\n" + a)
+    # lectura a buffer
+    a = "rc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer,"
+    i = s.find("    VkBufferImageCopy rc{};\n") if s is not None else -1
+    if i < 0: return None
+    s = s[:i] + "    if (r.level < t.skip) return false;\n" + s[i:]
+    step(a, "rc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level - t.skip, r.layer,")
+    return s
+edit("runtime/src/nnsdk/nvn/executor.cpp", texture_skip, "executor.cpp: texturas BC grandes sin el mip mayor (P3R)")
+if fail:
+    print("\n".join("FAIL " + f for f in fail)); sys.exit(1)
