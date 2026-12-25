@@ -5,7 +5,8 @@
   python3 tools/sm86/p3r_batch.py DUMP_DIR OUT_DIR [--spec build/sm86/instructions.json] [--workers 4]
 
 Per shader it writes OUT_DIR/sh_<hash>.spv and .json (the translator's reflection + stage); a summary goes to
-OUT_DIR/resumen.txt. Stage comes from control+0x54 >> 16 (0 vertex, 1 fragment, 5 compute; 2 geometry unsupported);
+OUT_DIR/resumen.txt. Stage of graphics programs comes from their SPH header, else control+0x54 >> 16 (0 vertex,
+1 fragment, 2 geometry, 5 compute);
 the compute workgroup shape from control+0x58 (glsl.compute_shape)."""
 import argparse, collections, json, re, struct, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
@@ -35,6 +36,21 @@ def init(spec):
     _dec = prog.Decoder(Path(spec))
 
 
+def sph_stage(code):
+    """Etapa segun la cabecera SPH del propio codigo (CommonWord0: tipo 4:0, etapa 13:10). None si no parece SPH."""
+    if len(code) < 0x50:
+        return None
+    w = struct.unpack_from("<I", code, 0)[0]
+    kind, st = w & 0x1f, (w >> 10) & 0xf
+    if (w >> 16) & 0x1f != 0x0c:  # presentes en todos los SPH de este juego (bytes 2 = 0x0c)
+        return None
+    if kind == 2 and st == 5:
+        return "ps"
+    if kind == 1 and st in (1, 4):
+        return {1: "vs", 4: "gs"}[st]
+    return None
+
+
 def one(args):
     cf, out, keep_glsl = args
     cf, out = Path(cf), Path(out)
@@ -46,6 +62,8 @@ def one(args):
         return cf.stem, "control corto", ""
     st = struct.unpack_from("<I", ctrl, 0x54)[0] >> 16
     stage = STAGE.get(st)
+    if stage != "cs":  # el control de algunos programas graficos no es el suyo: manda la SPH
+        stage = sph_stage(code) or stage
     if not stage:
         return cf.stem, f"etapa {st} sin soporte", ""
     try:
