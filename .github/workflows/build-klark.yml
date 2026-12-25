@@ -1,0 +1,43 @@
+name: build-klark
+
+# APK percobaan: port P3R milik klark231 (GPL-3.0-or-later, https://github.com/klark231/p3r-recomp, branch test)
+# dibangun apa adanya pada commit tetap, untuk membandingkan penerjemah shader di perangkat. Paketnya
+# io.github.klark231.p3rport, jadi terpasang berdampingan dengan APK kita. Ditandatangani kunci debug.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-klark.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: klark231/p3r-recomp
+          ref: 9fd68ed33a7f397cd1548292549f6b675e04ca30
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build > /dev/null
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      - name: Third-party sources
+        run: bash tools/setup.sh
+      - name: Build APK
+        run: RELEASE=1 APK_OUT="build/p3rport-klark.apk" bash tools/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p3rport-klark
+          path: build/p3rport-klark.apk
+          if-no-files-found: error
