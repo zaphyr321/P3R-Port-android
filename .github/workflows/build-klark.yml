@@ -39,6 +39,26 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      # VROOOM (Vulkan por CPU, Apache-2.0) para meterlo en la APK como driver integrado.
+      - uses: actions/checkout@v4
+        with:
+          repository: google/vrooom
+          ref: aab46abe99225ad37ffc041e7adf01f990ea62a0
+          path: vrooom
+          persist-credentials: false
+      - name: Build VROOOM
+        working-directory: vrooom
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable aarch64-linux-android
+          BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android33-clang"
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android33-clang"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,undefs -C link-arg=-Wl,-soname,libvulkan_vrooom.so -C link-arg=-Wl,-z,max-page-size=16384"
+          cargo +stable build --locked --release -p vrooom-icd --target aarch64-linux-android
+          "$BIN/llvm-strip" --strip-unneeded target/aarch64-linux-android/release/libvulkan_vrooom.so
+          echo "VROOOM_SO=$PWD/target/aarch64-linux-android/release/libvulkan_vrooom.so" >> "$GITHUB_ENV"
       - name: Third-party sources
         run: bash tools/setup.sh
       - name: Translator fixes (SULD/SURED bindless, typeless image reads)

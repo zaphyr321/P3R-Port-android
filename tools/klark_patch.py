@@ -151,4 +151,54 @@ sub(win, "        debug_dump_frame(t);\n", """        {
         }
         debug_dump_frame(t);
 """)
+# VROOOM dentro de la APK: opcion fija en el menu de drivers. Se carga desde nativeLibraryDir con libadrenotools, sin
+# zip, y no se descarta sola si tarda mas de la cuenta en dibujar el primer frame.
+drv = "runtime/src/nnsdk/nvn/driver.cpp"
+sub(drv, """    if (access((r + "/probando").c_str(), F_OK) == 0) {""",
+    """    const bool builtin = folder == "vrooom_integrado";
+    if (!builtin && access((r + "/probando").c_str(), F_OK) == 0) {""")
+sub(drv, """    const std::string hooks = library_dir(), dir = r + "/" + folder + "/";
+    if (FILE* t = fopen((r + "/probando").c_str(), "w")) fclose(t);""",
+    """    const std::string hooks = library_dir(), dir = builtin ? hooks : r + "/" + folder + "/";
+    if (!builtin)
+        if (FILE* t = fopen((r + "/probando").c_str(), "w")) fclose(t);""")
+sub(drv, """    const std::string part = "/drivers/" + g_folder + "/";""",
+    """    const std::string part = g_folder == "vrooom_integrado" ? std::string("libvulkan_vrooom.so") : "/drivers/" + g_folder + "/";""")
+
+drj = "android/java/io/github/klark231/p3rport/Drivers.java"
+sub(drj, """    static File root(Context c) {""", """    static final String BUILTIN = "vrooom_integrado", BUILTIN_LIB = "libvulkan_vrooom.so";
+
+    static boolean hasBuiltin(Context c) {
+        return new File(c.getApplicationInfo().nativeLibraryDir, BUILTIN_LIB).isFile();
+    }
+
+    static void chooseBuiltin(Context c) throws IOException {
+        root(c).mkdirs();
+        new File(root(c), "probando").delete();
+        try (FileWriter w = new FileWriter(new File(root(c), "elegido"))) {
+            w.write(BUILTIN + "\\n" + BUILTIN_LIB + "\\n");
+        }
+    }
+
+    static File root(Context c) {""")
+sub(drj, """        if (lines.size() < 2 || !new File(new File(root(c), lines.get(0)), lines.get(1)).isFile()) return null;""",
+    """        if (lines.size() >= 2 && BUILTIN.equals(lines.get(0))) return hasBuiltin(c) ? BUILTIN : null;
+        if (lines.size() < 2 || !new File(new File(root(c), lines.get(0)), lines.get(1)).isFile()) return null;""")
+
+dra = "android/java/io/github/klark231/p3rport/DriverActivity.java"
+sub(dra, """        for (Drivers.Driver d : Drivers.list(this))""", """        if (Drivers.hasBuiltin(this))
+            entry("VROOOM CPU (built-in)", "Draws with the CPU: very slow, only to compare pictures",
+                    Drivers.BUILTIN.equals(chosen), () -> {
+                        try {
+                            Drivers.chooseBuiltin(this);
+                        } catch (IOException e) {
+                            say("Could not save it: " + e.getMessage(), true);
+                            return;
+                        }
+                        build();
+                    }, null);
+        for (Drivers.Driver d : Drivers.list(this))""")
+
+sub("tools/build_apk.sh", """cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"\n""",
+    """cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"\ncp "$VROOOM_SO" "$STAGE/lib/arm64-v8a/libvulkan_vrooom.so"\n""")
 print("klark_patch ok")
