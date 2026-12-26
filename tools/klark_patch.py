@@ -76,4 +76,40 @@ sub(run, loop, "        usleep(100'000);\n" + r"""        if (tenths % 50 == 0) 
 """ + "        if (tenths % 10 == 0 && list_threads")
 sub("android/java/io/github/klark231/p3rport/BugReport.java", '"rutas.txt", "integer_textures.txt"',
     '"rutas.txt", "integer_textures.txt", "last_exit.txt"')
+# En un segfault: las instrucciones alrededor de pc, lr y los primeros marcos, y la memoria a la que apuntan los
+# registros, para desensamblarlo sin tener el juego.
+bt = """        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    fflush(out);
+"""
+sub(crash, bt, bt + r"""    if (!snapshot && sig != SIGUSR2) {
+        uint64_t at[5] = {mc.pc, mc.regs[30], 0, 0, 0};
+        uint64_t walk = mc.regs[29];
+        for (int k = 2; k < 5 && walk && !(walk & 7) && readable(walk); k++) {
+            auto* frame = reinterpret_cast<uint64_t*>(walk);
+            at[k] = frame[1] & 0x0000007fffffffffull;
+            if (frame[0] <= walk) break;
+            walk = frame[0];
+        }
+        for (uint64_t a : at) {
+            a &= 0x0000007fffffffffull;
+            const uint64_t lo = (a - 0x200) & ~3ull;
+            if (!a || !readable(lo) || !readable(a + 0x3c)) continue;
+            fprintf(out, "CODE %s", describe_addr(a).c_str());
+            for (uint64_t w = lo; w < a + 0x40; w += 4)
+                fprintf(out, "%s%08x", (w - lo) % 64 ? " " : "\n  ", *reinterpret_cast<const uint32_t*>(w));
+            fprintf(out, "\n");
+        }
+        for (int r = 0; r < 29; r++) {
+            const uint64_t v = mc.regs[r] & ~7ull;
+            if (v < 0x100000 || !readable(v) || !readable(v + 0x78)) continue;
+            fprintf(out, "MEM x%d %llx:", r, static_cast<unsigned long long>(v));
+            for (int w = 0; w < 16; w++)
+                fprintf(out, " %016llx", static_cast<unsigned long long>(reinterpret_cast<const uint64_t*>(v)[w]));
+            fprintf(out, "\n");
+        }
+        fflush(out);
+    }
+""")
 print("klark_patch ok")
