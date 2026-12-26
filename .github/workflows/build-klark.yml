@@ -1,7 +1,7 @@
 name: build-klark
 
 # APK percobaan: port P3R milik klark231 (GPL-3.0-or-later, https://github.com/klark231/p3r-recomp, branch test)
-# dibangun apa adanya pada commit tetap, untuk membandingkan penerjemah shader di perangkat. Paketnya
+# dibangun pada commit tetap dengan tambalan kecil tools/klark_patch.py, untuk membandingkan penerjemah shader di perangkat. Paketnya
 # io.github.klark231.p3rport, jadi terpasang berdampingan dengan APK kita. Ditandatangani kunci debug.
 on:
   workflow_dispatch:
@@ -21,6 +21,13 @@ jobs:
           repository: klark231/p3r-recomp
           ref: 9fd68ed33a7f397cd1548292549f6b675e04ca30
           persist-credentials: false
+      # Parche de tools/klark_patch.py (emulacion PAC y pool de 3285 MB) desde este repositorio.
+      - uses: actions/checkout@v4
+        with:
+          path: ours
+          persist-credentials: false
+      - name: Patch for chips without PAC
+        run: python3 ours/tools/klark_patch.py .
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
