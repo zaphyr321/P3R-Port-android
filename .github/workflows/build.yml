@@ -9,6 +9,8 @@ on:
     paths-ignore:
       - 'tools/sm86/**'
       - '**/*.md'
+      - 'tools/klark_patch.py'
+      - '.github/workflows/build-klark.yml'
 
 permissions:
   contents: read

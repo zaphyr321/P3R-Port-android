@@ -2,7 +2,8 @@
 """Parche minimo para la APK de prueba de klark231/p3r-recomp en chips sin PAC (Dimensity 7300).
 
 Uso: klark_patch.py <arbol de p3r-recomp>. Mete el manejador de SIGILL de p3r_patch.py (RETAA -> RET, etc.) y deja el
-pool de aplicacion en 4096 MB en vez de 9 GB (con 3285 MB el juego agoto el pool a los 194 s).
+pool de aplicacion en 4096 MB en vez de 9 GB (con 3285 MB el juego agoto el pool a los 194 s), y escribe los
+ajustes de partida que funcionan en ese telefono.
 """
 import ast
 import pathlib
@@ -32,4 +33,25 @@ sub(crash, "std::atomic<uint64_t> g_watch_page{0};", handler.strip("\n") + "\n\n
 uc = "    auto& mc = static_cast<ucontext_t*>(ctx)->uc_mcontext;\n"
 sub(crash, uc, uc + "    if (sig == SIGILL && handle_sigill(mc)) return;\n")
 sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{4096} << 20 :")
+# Ajustes de partida: los que funcionan en el telefono de prueba (su p3r.ini). Se escriben una sola vez (marca
+# p3r_bawaan); solo las claves que faltan, asi que lo elegido en el menu no se toca.
+DEFAULTS = r"""void write_default_settings() {
+    const nnsdk::ini::Values have = nnsdk::ini::read();
+    if (have.count("p3r_bawaan")) return;
+    static const char* const kDefaults[][2] = {
+        {"sombras_baja", "1"}, {"sin_sombras", "1"}, {"sin_sombras_dinamicas", "1"}, {"sin_af", "1"},
+        {"low_memory", "1"}, {"ue_calidad", "3"}, {"ue_resolucion", "60"}, {"ue_salida", "67"},
+        {"capture_button_on", "1"}, {"p3r_bawaan", "1"}};
+    FILE* f = fopen(nnsdk::ini::path().c_str(), "a");
+    if (!f) return;
+    fputc('\n', f);
+    for (const auto& kv : kDefaults)
+        if (!have.count(kv[0])) fprintf(f, "%s = %s\n", kv[0], kv[1]);
+    fclose(f);
+}
+
+"""
+run = "runtime/src/loader/run.cpp"
+sig = "size_t app_pool_size(uint64_t program_id) {\n"
+sub(run, sig, DEFAULTS + sig + "    write_default_settings();\n")
 print("klark_patch ok")
