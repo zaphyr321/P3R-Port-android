@@ -2,7 +2,7 @@
 """Parche minimo para la APK de prueba de klark231/p3r-recomp en chips sin PAC (Dimensity 7300).
 
 Uso: klark_patch.py <arbol de p3r-recomp>. Mete el manejador de SIGILL de p3r_patch.py (RETAA -> RET, etc.) y deja el
-pool de aplicacion como en nuestro port (3285 MB, probado en un telefono de 8 GB) en vez de 9 GB.
+pool de aplicacion en 4096 MB en vez de 9 GB (con 3285 MB el juego agoto el pool a los 194 s).
 """
 import ast
 import pathlib
@@ -31,5 +31,5 @@ for h in ('#include "loader/nso.h"\n', "#include <cmath>\n"):
 sub(crash, "std::atomic<uint64_t> g_watch_page{0};", handler.strip("\n") + "\n\nstd::atomic<uint64_t> g_watch_page{0};")
 uc = "    auto& mc = static_cast<ucontext_t*>(ctx)->uc_mcontext;\n"
 sub(crash, uc, uc + "    if (sig == SIGILL && handle_sigill(mc)) return;\n")
-sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{0xCD500000} :")
+sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{4096} << 20 :")
 print("klark_patch ok")

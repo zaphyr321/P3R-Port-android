@@ -21,7 +21,7 @@ jobs:
           repository: klark231/p3r-recomp
           ref: 9fd68ed33a7f397cd1548292549f6b675e04ca30
           persist-credentials: false
-      # Parche de tools/klark_patch.py (emulacion PAC y pool de 3285 MB) desde este repositorio.
+      # Parche de tools/klark_patch.py (emulacion PAC y pool de 4096 MB) desde este repositorio.
       - uses: actions/checkout@v4
         with:
           path: ours
