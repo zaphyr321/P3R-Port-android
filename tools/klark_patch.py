@@ -201,4 +201,19 @@ sub(dra, """        for (Drivers.Driver d : Drivers.list(this))""", """        i
 
 sub("tools/build_apk.sh", """cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"\n""",
     """cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"\ncp "$VROOOM_SO" "$STAGE/lib/arm64-v8a/libvulkan_vrooom.so"\n""")
+# Permintaan pengguna: APK ini otomatis memakai VROOOM, apa pun pilihan di menu driver. Folder (atau berkas) bernama
+# tanpa_vrooom di folder data game mengembalikan pilihan menu.
+sub(drv, """    FILE* f = fopen((r + "/elegido").c_str(), "r");
+    if (!f) return nullptr;
+    const std::string folder = first_line(f), library = first_line(f);
+    fclose(f);
+""", """    std::string folder = "vrooom_integrado", library = "libvulkan_vrooom.so";
+    const char* data = getenv("NIER_DATA");
+    if (data && access((std::string(data) + "/tanpa_vrooom").c_str(), F_OK) == 0) {
+        FILE* f = fopen((r + "/elegido").c_str(), "r");
+        if (!f) return nullptr;
+        folder = first_line(f), library = first_line(f);
+        fclose(f);
+    }
+""")
 print("klark_patch ok")
