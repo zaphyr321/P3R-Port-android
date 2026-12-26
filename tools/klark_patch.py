@@ -33,6 +33,19 @@ sub(crash, "std::atomic<uint64_t> g_watch_page{0};", handler.strip("\n") + "\n\n
 uc = "    auto& mc = static_cast<ucontext_t*>(ctx)->uc_mcontext;\n"
 sub(crash, uc, uc + "    if (sig == SIGILL && handle_sigill(mc)) return;\n")
 sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{4096} << 20 :")
+# El detector de cuelgues de Unreal (FHeartBeatThread) mata el juego escribiendo en la direccion 3 si no se presenta
+# un frame a tiempo (visto a los 127 s con los shaders compilando). Sus dos escrituras pasan a nop; se comprueba la
+# instruccion original, asi que en otra version del juego no se toca nada.
+sub("runtime/src/loader/run.cpp", "    if (!probe::install(g_main, err) || !tls::patch(g_main, err) ||\n",
+    "    for (const size_t off : {size_t{0x18959a4}, size_t{0x18959b8}}) {\n"
+    "        uint32_t* at = reinterpret_cast<uint32_t*>(g_main.base + off);\n"
+    "        if (off + 4 <= g_main.size && *at == 0xb9000109u) {\n"
+    "            *at = 0xd503201fu;\n"
+    "            __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + 1));\n"
+    "            printf(\"[p3r] detector de cuelgues de Unreal desactivado en main+0x%zx\\n\", off);\n"
+    "        }\n"
+    "    }\n"
+    "    if (!probe::install(g_main, err) || !tls::patch(g_main, err) ||\n")
 # Ajustes de partida: los que funcionan en el telefono de prueba (su p3r.ini). Se escriben una sola vez (marca
 # p3r_bawaan); solo las claves que faltan, asi que lo elegido en el menu no se toca.
 DEFAULTS = r"""void write_default_settings() {
