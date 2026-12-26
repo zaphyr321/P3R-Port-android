@@ -133,4 +133,22 @@ a = text.index("                // The Switch 2 shaders the game bound")
 b = text.index("                File[] dumps = new File(DUMPS).listFiles();")
 c = text.index("                result = String.format(")
 (root / br).write_text(text[:a] + text[b:c] + text[a:b] + text[c:], encoding="utf-8")
+# Diagnostico con VROOOM (Vulkan por CPU): cada 60 frames presentados se guarda la imagen que pinto el juego en
+# /storage/emulated/0/NieR-volcados (f<frame>_ventana.ppm), aunque no llegue a la pantalla. Maximo 8 por arranque.
+win = "runtime/src/nnsdk/nvn/window.cpp"
+sub(win, "#include <pthread.h>\n", "#include <pthread.h>\n#include <sys/stat.h>\n#include <cstdio>\n#include <cstdlib>\n")
+sub(win, "        debug_dump_frame(t);\n", """        {
+            static int saved = 0;
+            const char* data = getenv("NIER_DATA");
+            if (data && saved < 8 && w.presented % 60 == 30 && strstr(nvn::vk()->props.deviceName, "VROOOM")) {
+                mkdir("/storage/emulated/0/NieR-volcados", 0777);
+                if (FILE* f = fopen((std::string(data) + "/trazar").c_str(), "w")) {
+                    fclose(f);
+                    saved++;
+                    NVN_LOG("vrooom: guardando la imagen %d de 8 en NieR-volcados\\n", saved);
+                }
+            }
+        }
+        debug_dump_frame(t);
+""")
 print("klark_patch ok")
