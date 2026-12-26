@@ -112,4 +112,12 @@ sub(crash, bt, bt + r"""    if (!snapshot && sig != SIGUSR2) {
         fflush(out);
     }
 """)
+# En el informe, las imagenes del frame capturado van antes que los shaders: si la subida del zip se corta, llegan
+# igual el log y las imagenes, que es lo que dice donde esta el fallo.
+br = "android/java/io/github/klark231/p3rport/BugReport.java"
+text = (root / br).read_text(encoding="utf-8")
+a = text.index("                // The Switch 2 shaders the game bound")
+b = text.index("                File[] dumps = new File(DUMPS).listFiles();")
+c = text.index("                result = String.format(")
+(root / br).write_text(text[:a] + text[b:c] + text[a:b] + text[c:], encoding="utf-8")
 print("klark_patch ok")
