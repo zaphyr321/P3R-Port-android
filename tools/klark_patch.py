@@ -54,4 +54,26 @@ DEFAULTS = r"""void write_default_settings() {
 run = "runtime/src/loader/run.cpp"
 sig = "size_t app_pool_size(uint64_t program_id) {\n"
 sub(run, sig, DEFAULTS + sig + "    write_default_settings();\n")
+# Memoria cada 5 s en el log (y volcado a disco, para que no se pierda si Android mata el proceso), y el motivo del
+# ultimo cierre dentro del informe.
+loop = "        usleep(100'000);\n        if (tenths % 10 == 0 && list_threads"
+sub(run, loop, "        usleep(100'000);\n" + r"""        if (tenths % 50 == 0) {
+            long resident = 0, available = 0;
+            char row[128];
+            if (FILE* f = fopen("/proc/self/status", "r")) {
+                while (fgets(row, sizeof row, f))
+                    if (sscanf(row, "VmRSS: %ld kB", &resident) == 1) break;
+                fclose(f);
+            }
+            if (FILE* f = fopen("/proc/meminfo", "r")) {
+                while (fgets(row, sizeof row, f))
+                    if (sscanf(row, "MemAvailable: %ld kB", &available) == 1) break;
+                fclose(f);
+            }
+            printf("[mem] %d s: resident %ld MB, available %ld MB\n", tenths / 10, resident / 1024, available / 1024);
+            fflush(stdout);
+        }
+""" + "        if (tenths % 10 == 0 && list_threads")
+sub("android/java/io/github/klark231/p3rport/BugReport.java", '"rutas.txt", "integer_textures.txt"',
+    '"rutas.txt", "integer_textures.txt", "last_exit.txt"')
 print("klark_patch ok")
