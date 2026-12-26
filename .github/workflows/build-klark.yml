@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/build-klark.yml', 'tools/klark_patch.py']
+    paths: ['.github/workflows/build-klark.yml', 'tools/klark_patch.py', 'tools/klark_eden_patch.py']
 
 permissions:
   contents: read
@@ -41,6 +41,8 @@ jobs:
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
       - name: Third-party sources
         run: bash tools/setup.sh
+      - name: Translator fixes (SULD/SURED bindless, typeless image reads)
+        run: python3 ours/tools/klark_eden_patch.py .
       # Misma clave de depuracion entre builds (guardada en la cache, no en el repositorio), para actualizar la APK
       # sin desinstalarla.
       - uses: actions/cache@v4

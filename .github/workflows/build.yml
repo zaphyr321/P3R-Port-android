@@ -10,6 +10,7 @@ on:
       - 'tools/sm86/**'
       - '**/*.md'
       - 'tools/klark_patch.py'
+      - 'tools/klark_eden_patch.py'
       - '.github/workflows/build-klark.yml'
 
 permissions:
