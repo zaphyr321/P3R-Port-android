@@ -2,7 +2,7 @@
 """Parche minimo para la APK de prueba de klark231/p3r-recomp en chips sin PAC (Dimensity 7300).
 
 Uso: klark_patch.py <arbol de p3r-recomp>. Mete el manejador de SIGILL de p3r_patch.py (RETAA -> RET, etc.) y deja el
-pool de aplicacion en 4096 MB en vez de 9 GB (con 3285 MB el juego agoto el pool a los 194 s), y escribe los
+pool de aplicacion en 4608 MB en vez de 9 GB (con 3285 MB el juego agoto el pool a los 194 s y con 4096 a los 618 s), y escribe los
 ajustes de partida que funcionan en ese telefono.
 """
 import ast
@@ -32,7 +32,7 @@ for h in ('#include "loader/nso.h"\n', "#include <cmath>\n"):
 sub(crash, "std::atomic<uint64_t> g_watch_page{0};", handler.strip("\n") + "\n\nstd::atomic<uint64_t> g_watch_page{0};")
 uc = "    auto& mc = static_cast<ucontext_t*>(ctx)->uc_mcontext;\n"
 sub(crash, uc, uc + "    if (sig == SIGILL && handle_sigill(mc)) return;\n")
-sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{4096} << 20 :")
+sub("runtime/src/loader/run.cpp", "? size_t{9} << 30 :", "? size_t{4608} << 20 :")
 # El detector de cuelgues de Unreal (FHeartBeatThread) mata el juego escribiendo en la direccion 3 si no se presenta
 # un frame a tiempo (visto a los 127 s con los shaders compilando). Sus dos escrituras pasan a nop; se comprueba la
 # instruccion original, asi que en otra version del juego no se toca nada.
