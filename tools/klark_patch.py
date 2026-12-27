@@ -216,4 +216,152 @@ sub(drv, """    FILE* f = fopen((r + "/elegido").c_str(), "r");
         fclose(f);
     }
 """)
+# VROOOM tidak bisa menampilkan swapchain di HP ini (layar hitam, padahal gambar yang dirender benar). Dengan VROOOM,
+# tidak dibuat swapchain: gambar game disalin ke memori CPU lalu ditulis ke ANativeWindow dengan lock/unlockAndPost.
+sub(win, "#include <pthread.h>\n", "#include <pthread.h>\n#include <dlfcn.h>\n")
+sub(win, "bool create_swapchain(nvn::Window& w) {\n    nvn::VkContext* c = nvn::vk();\n    if (!c) return false;\n",
+    """bool cpu_window() {
+    nvn::VkContext* c = nvn::vk();
+    return c && strstr(c->props.deviceName, "VROOOM");
+}
+
+bool create_swapchain(nvn::Window& w) {
+    nvn::VkContext* c = nvn::vk();
+    if (!c) return false;
+    if (cpu_window()) {
+        NVN_LOG("vrooom: tanpa swapchain, gambar dikirim ke layar lewat CPU\\n");
+        return true;
+    }
+""")
+sub(win, "// The picture on screen: frame generation's picture", """// Gambar game -> image 1280x720 -> buffer CPU -> ANativeWindow.
+void cpu_show(nvn::Window& w, nvn::Texture* t) {
+    using namespace nvn;
+    constexpr uint32_t W = 1280, H = 720;
+    VkContext* c = vk();
+    if (!w.native_window || !t) return;
+    static VkImage image;
+    static VkBuffer buffer;
+    static VkCommandPool pool;
+    static VkCommandBuffer cmd;
+    static VkFence fence;
+    static const uint8_t* pixels;
+    static int state = 0;  // 0: belum, 1: siap, -1: gagal
+    using SetGeometry = int32_t (*)(ANativeWindow*, int32_t, int32_t, int32_t);
+    using Lock = int32_t (*)(ANativeWindow*, ANativeWindow_Buffer*, ARect*);
+    using Post = int32_t (*)(ANativeWindow*);
+    static SetGeometry set_geometry;
+    static Lock lock_window;
+    static Post post;
+    auto alloc = [&](const VkMemoryRequirements& req, VkMemoryPropertyFlags want) -> VkDeviceMemory {
+        for (uint32_t k = 0; k < c->memory.memoryTypeCount; k++)
+            if ((req.memoryTypeBits >> k & 1) && (c->memory.memoryTypes[k].propertyFlags & want) == want) {
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = k;
+                VkDeviceMemory m = VK_NULL_HANDLE;
+                return vkAllocateMemory(c->device, &ai, nullptr, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
+            }
+        return VK_NULL_HANDLE;
+    };
+    if (state == 0) {
+        state = -1;
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        if (lib) {
+            set_geometry = reinterpret_cast<SetGeometry>(dlsym(lib, "ANativeWindow_setBuffersGeometry"));
+            lock_window = reinterpret_cast<Lock>(dlsym(lib, "ANativeWindow_lock"));
+            post = reinterpret_cast<Post>(dlsym(lib, "ANativeWindow_unlockAndPost"));
+        }
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {W, H, 1};
+        ii.mipLevels = ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = W * H * 4;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (!post || !set_geometry || !lock_window || vkCreateImage(c->device, &ii, nullptr, &image) != VK_SUCCESS ||
+            vkCreateBuffer(c->device, &bi, nullptr, &buffer) != VK_SUCCESS)
+            return;
+        VkMemoryRequirements ir, br;
+        vkGetImageMemoryRequirements(c->device, image, &ir);
+        vkGetBufferMemoryRequirements(c->device, buffer, &br);
+        VkDeviceMemory im = alloc(ir, 0);
+        VkDeviceMemory bm = alloc(br, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        if (!im || !bm || vkBindImageMemory(c->device, image, im, 0) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, buffer, bm, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, bm, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+            return;
+        pixels = static_cast<const uint8_t*>(mapped);
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = c->queue_family;
+        vkCreateCommandPool(c->device, &pci, nullptr, &pool);
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(c->device, &ai, &cmd);
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        vkCreateFence(c->device, &fi, nullptr, &fence);
+        state = 1;
+        NVN_LOG("vrooom: jalur layar CPU siap\\n");
+    }
+    if (state != 1) return;
+    {
+        std::unique_lock executor_lock(executor_mutex());
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(cmd, 0);
+        vkBeginCommandBuffer(cmd, &bi);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (!blit_to_swapchain(*t, w.crop, image, VK_FORMAT_R8G8B8A8_UNORM, VkExtent2D{W, H}, cmd)) {
+            VkClearColorValue black{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        }
+        barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {W, H, 1};
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        std::lock_guard queue_lock(vk_queue_mutex());
+        vkResetFences(c->device, 1, &fence);
+        vkQueueSubmit(c->queue, 1, &si, fence);
+    }
+    vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    ANativeWindow* window = static_cast<ANativeWindow*>(w.native_window);
+    set_geometry(window, W, H, 1 /* WINDOW_FORMAT_RGBA_8888 */);
+    ANativeWindow_Buffer out{};
+    if (const int32_t r = lock_window(window, &out, nullptr); r != 0) {
+        static int logged = 0;
+        if (logged++ < 3) NVN_LOG("vrooom: ANativeWindow_lock gagal (%d)\\n", r);
+        return;
+    }
+    const uint32_t rows = std::min<uint32_t>(H, out.height), cols = std::min<uint32_t>(W, out.width);
+    for (uint32_t y = 0; y < rows; y++) {
+        auto* dst = static_cast<uint32_t*>(out.bits) + size_t{y} * out.stride;
+        const auto* src = reinterpret_cast<const uint32_t*>(pixels) + size_t{y} * W;
+        for (uint32_t x = 0; x < cols; x++) dst[x] = src[x] | 0xff000000u;  // alpha game diabaikan
+    }
+    post(window);
+    nnsdk::frame_presented();
+}
+
+// The picture on screen: frame generation's picture""")
+sub(win, "    std::lock_guard present_lock(g_present_mutex);\n    if (!w.swapchain) return;\n",
+    "    std::lock_guard present_lock(g_present_mutex);\n    if (cpu_window()) {\n        cpu_show(w, t);\n        return;\n    }\n    if (!w.swapchain) return;\n")
+sub(win, "    if (!w.swapchain) {  // sin ventana (en segundo plano)",
+    "    if (!w.swapchain && !(cpu_window() && w.native_window)) {  // sin ventana (en segundo plano)")
 print("klark_patch ok")
