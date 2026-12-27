@@ -412,6 +412,22 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
             NVN_LOG("derau: gambar penuh derau (selisih rata-rata %.0f): frame direkam\\n", rough);
             nvn::request_trace(true);
         }
+        // Adegan hampir seluruhnya hitam (dialog Mitsuru di Lounge): direkam otomatis, maks. 2.
+        {
+            int dark = 0;
+            float total = 0;
+            for (int k = 0; k < kProbeW * kProbeH; k++) dark += lum[k] < 90, total += lum[k];
+            static int dark_run = 0, dark_taken = 0;
+            static auto dark_last = std::chrono::steady_clock::now() - std::chrono::seconds(120);
+            const bool mostly_dark = dark * 5 >= kProbeW * kProbeH * 3 && total / (kProbeW * kProbeH * 3) > 8;
+            dark_run = mostly_dark ? dark_run + 1 : 0;
+            if (dark_run == 40 && dark_taken < 2 && std::chrono::steady_clock::now() - dark_last > std::chrono::seconds(60)) {
+                dark_taken++;
+                dark_last = std::chrono::steady_clock::now();
+                NVN_LOG("gelap: %d%% layar hitam: frame direkam\\n", dark * 100 / (kProbeW * kProbeH));
+                nvn::request_trace(true);
+            }
+        }
         // Layar memutih (Dorm Entrance): rekam satu frame saat putih, lalu satu lagi saat sudah normal.
         const float brightness = (now_mean[0] + now_mean[1] + now_mean[2]) / 3;
         static int normal_age = 1000, pair = 0;
