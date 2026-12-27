@@ -364,4 +364,77 @@ sub(win, "    std::lock_guard present_lock(g_present_mutex);\n    if (!w.swapcha
     "    std::lock_guard present_lock(g_present_mutex);\n    if (cpu_window()) {\n        cpu_show(w, t);\n        return;\n    }\n    if (!w.swapchain) return;\n")
 sub(win, "    if (!w.swapchain) {  // sin ventana (en segundo plano)",
     "    if (!w.swapchain && !(cpu_window() && w.native_window)) {  // sin ventana (en segundo plano)")
+# Deteksi kedipan warna (Lounge, PanVK): rata-rata warna gambar game tiap frame; kalau melonjak bolak-balik, dicatat
+# di log dan frame-nya direkam otomatis (maks. 2 kejadian x 2 frame). Matikan: <data>/tanpa_deteksi_kedip.
+sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    {
+        float mean[3] = {};
+        for (int k = 0; k < kProbeW * kProbeH; k++) {
+            const uint8_t* q = p.mapped + k * bytes;
+            if (p.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+                uint32_t v;
+                memcpy(&v, q, 4);
+                for (int c = 0; c < 3; c++) mean[c] += (v >> (10 * c) & 0x3ff) / 4.0f;
+            } else if (p.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                uint16_t h[3];
+                memcpy(h, q, 6);
+                for (int c = 0; c < 3; c++) mean[c] += std::min(std::max(half_to_float(h[c]), 0.0f), 1.0f) * 255;
+            } else {
+                const bool bgr = p.format == VK_FORMAT_B8G8R8A8_UNORM || p.format == VK_FORMAT_B8G8R8A8_SRGB;
+                for (int c = 0; c < 3; c++) mean[c] += q[bgr ? 2 - c : c];
+            }
+        }
+        constexpr int kHistory = 30;
+        static float history[kHistory][3];
+        static int jumps[kHistory];  // +1 melonjak terang, -1 melonjak gelap
+        static int seen = 0, taken = 0, follow = 0;
+        static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+        float* now_mean = history[seen % kHistory];
+        for (int c = 0; c < 3; c++) now_mean[c] = mean[c] / (kProbeW * kProbeH);
+        jumps[seen % kHistory] = 0;
+        if (seen > 0) {
+            const float* before = history[(seen - 1) % kHistory];
+            float biggest = 0, sum = 0;
+            for (int c = 0; c < 3; c++) {
+                biggest = std::max(biggest, std::fabs(now_mean[c] - before[c]));
+                sum += now_mean[c] - before[c];
+            }
+            if (biggest > 14) jumps[seen % kHistory] = sum > 0 ? 1 : -1;
+        }
+        seen++;
+        if (follow && --follow == 0) nvn::request_trace(true);
+        int count = 0, turns = 0, previous = 0;
+        for (int k = std::max(0, seen - kHistory); k < seen; k++)
+            if (const int j = jumps[k % kHistory]) {
+                count++;
+                turns += previous && j != previous;
+                previous = j;
+            }
+        const auto now_time = std::chrono::steady_clock::now();
+        if (count >= 4 && turns >= 2 && taken < 2 && now_time - last >= std::chrono::seconds(15) &&
+            !NVN_FLAG("tanpa_deteksi_kedip")) {
+            last = now_time;
+            taken++;
+            NVN_LOG("kedip: %d lonjakan warna (%d berbalik arah) dalam %d frame; rata-rata RGB per frame:\\n", count, turns,
+                    std::min(seen, kHistory));
+            for (int k = std::max(0, seen - kHistory); k < seen; k++)
+                NVN_LOG("kedip:   %d: %.0f %.0f %.0f\\n", k, history[k % kHistory][0], history[k % kHistory][1],
+                        history[k % kHistory][2]);
+            nvn::request_trace(true);
+            follow = 3;
+        }
+    }
+    if (NVN_FLAG("captura_barras")) {
+        int rows[2]""")
+# Sampel diambil setiap frame, dan diperiksa urut dari yang paling lama.
+sub(win, "    if (t && (NVN_FLAG(\"captura_destello\") || NVN_FLAG(\"captura_barras\"))) record_probe(probe, slot.cmd, *t, w.crop);\n",
+    "    if (t) record_probe(probe, slot.cmd, *t, w.crop);\n")
+sub(win, """    for (int k = 0; k < kPresentSlots; k++)
+        if (&g_probes[k] == &probe || vkGetFenceStatus(c->device, g_presenter.slots[k].done) == VK_SUCCESS)
+            check_probe(g_probes[k]);
+""", """    for (int n = 0, first = static_cast<int>(&slot - g_presenter.slots); n < kPresentSlots; n++) {
+        const int k = (first + n) % kPresentSlots;
+        if (&g_probes[k] != &probe && vkGetFenceStatus(c->device, g_presenter.slots[k].done) != VK_SUCCESS) break;
+        check_probe(g_probes[k]);
+    }
+""")
 print("klark_patch ok")
