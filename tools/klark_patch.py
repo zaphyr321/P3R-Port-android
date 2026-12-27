@@ -487,18 +487,4 @@ sub(exe, "    if (const int asked = g_trace_request.exchange(0, std::memory_orde
         }
     }
     if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {""")
-# Titik-titik / karakter hitam: base pass (>= 4 target warna, depth GEqual tanpa tulis) kalah tipis dari depth
-# pre-pass. Bias kecil ke arah kamera (reversed-Z) hanya untuk draw itu. Matikan: <data>/tanpa_bias_prepass.
-sub(exe, "    rs.depthClampEnable = (key.pass_flags & 2u) && vk()->depth_clamp ? VK_TRUE : VK_FALSE;\n",
-    "    if (key.color_count >= 4 && key.depth_stencil.depth_test && !key.depth_stencil.depth_write &&\n"
-    "        key.depth_stencil.depth_func == 7)\n"
-    "        rs.depthBiasEnable = VK_TRUE;\n"
-    "    rs.depthClampEnable = (key.pass_flags & 2u) && vk()->depth_clamp ? VK_TRUE : VK_FALSE;\n")
-sub(exe, "    if (!vk()->depth_bias_clamp) ds.bias[1] = 0.0f;  // without the feature the clamp must be 0\n",
-    "    if (!vk()->depth_bias_clamp) ds.bias[1] = 0.0f;  // without the feature the clamp must be 0\n"
-    "    if (st_.rt.count >= 4 && st_.depth_stencil.depth_test && !st_.depth_stencil.depth_write &&\n"
-    "        st_.depth_stencil.depth_func == 7 &&\n"
-    "        !(st_.polygon.offset_enables & (1u << std::min<uint8_t>(st_.polygon.polygon_mode, 2))) &&\n"
-    "        !NVN_FLAG(\"tanpa_bias_prepass\"))\n"
-    "        ds.bias[0] = 64.0f, ds.bias[1] = 0.0f, ds.bias[2] = 0.0f;\n")
 print("klark_patch ok")
