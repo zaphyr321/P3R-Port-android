@@ -432,7 +432,7 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
         const float brightness = (now_mean[0] + now_mean[1] + now_mean[2]) / 3;
         static int normal_age = 1000, pair = 0;
         const bool washed = std::min({now_mean[0], now_mean[1], now_mean[2]}) > 220, normal = brightness > 30 && brightness < 160;
-        if (pair == 0 && washed && normal_age <= 3 && !NVN_FLAG("tanpa_deteksi_kedip")) {
+        if (pair == 0 && seen > 1500 && washed && normal_age <= 3 && !NVN_FLAG("tanpa_deteksi_kedip")) {
             pair = 1;
             NVN_LOG("kedip: layar memutih (RGB %.0f %.0f %.0f): frame direkam\\n", now_mean[0], now_mean[1], now_mean[2]);
             nvn::request_trace(true);
