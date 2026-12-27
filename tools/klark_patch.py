@@ -487,4 +487,39 @@ sub(exe, "    if (const int asked = g_trace_request.exchange(0, std::memory_orde
         }
     }
     if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {""")
+# Kode shader Switch 2 yang belum ada di memori saat nvnProgramSetShaders (draw-nya tidak pernah digambar):
+# (1) cek lagi di awal panggilan berikutnya, sebelum staging-nya ditimpa; (2) jangan menyerah setelah 600 kali pakai
+# (menerjemahkan data acak pasti gagal permanen): cari di sekitarnya, lalu terus cek sesekali.
+prog = "runtime/src/nnsdk/nvn/program.cpp"
+sub(prog, "    p->stages.clear();\n    p->stages.resize(count);\n",
+    "    {\n"
+    "        std::lock_guard lock(g_nvn2_pending_mutex);\n"
+    "        if (!g_nvn2_pending.empty()) retry_pending_nvn2_code(0, 0, \"di awal nvnProgramSetShaders berikutnya\");\n"
+    "    }\n"
+    "    p->stages.clear();\n    p->stages.resize(count);\n")
+sub(prog, "        nvnshader::is_nvn2_control(stage.control) && stage.nvn2_code_waits < kNvn2CodeUses &&\n",
+    "        nvnshader::is_nvn2_control(stage.control) &&\n")
+sub(prog, "        std::lock_guard lock(g_nvn2_pending_mutex);\n        if (!stage.code_size) {\n            const uint32_t length = nvn2_code_length(stage);\n",
+    "        std::lock_guard lock(g_nvn2_pending_mutex);\n        if (!stage.code_size) {\n"
+    "            if (stage.nvn2_code_waits >= kNvn2CodeUses) {  // sudah lama: cek 1 dari 64 pemakaian\n"
+    "                if (++stage.nvn2_code_waits == 0) stage.nvn2_code_waits = kNvn2CodeUses;\n"
+    "                if (stage.nvn2_code_waits & 63) return false;\n"
+    "            }\n"
+    "            const uint32_t length = nvn2_code_length(stage);\n")
+sub(prog, """                if (++stage.nvn2_code_waits == kNvn2CodeUses)
+                    NVN_LOG("NVN2: el código de una etapa no apareció en %d usos: se traduce lo que hay\\n", kNvn2CodeUses);
+                return false;
+            }
+            const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));  // there now: ours from here on
+""", """                if (stage.nvn2_code_waits >= kNvn2CodeUses || ++stage.nvn2_code_waits < kNvn2CodeUses) return false;
+                int64_t found_at = 0;
+                const std::vector<uint8_t>* near = length ? find_nvn2_code_nearby(stage.code, length, stage.control, &found_at) : nullptr;
+                NVN_LOG("NVN2: kode stage (%u byte) belum ada di %#llx setelah %d pemakaian; di sekitarnya: %s (%+lld)\\\\n",
+                        length, static_cast<unsigned long long>(stage.code), kNvn2CodeUses, near ? "ketemu" : "tidak ada",
+                        static_cast<long long>(found_at));
+                if (!near) return false;
+                code.assign(near->begin(), near->end());
+            }
+            const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));  // there now: ours from here on
+""")
 print("klark_patch ok")
