@@ -365,7 +365,7 @@ sub(win, "    std::lock_guard present_lock(g_present_mutex);\n    if (!w.swapcha
 sub(win, "    if (!w.swapchain) {  // sin ventana (en segundo plano)",
     "    if (!w.swapchain && !(cpu_window() && w.native_window)) {  // sin ventana (en segundo plano)")
 # Deteksi kedipan warna (Lounge, PanVK): rata-rata warna gambar game tiap frame; kalau melonjak bolak-balik, dicatat
-# di log dan frame-nya direkam otomatis (maks. 2 kejadian x 2 frame). Matikan: <data>/tanpa_deteksi_kedip.
+# di log dan frame-nya direkam otomatis (maks. 1 kejadian x 2 frame). Matikan: <data>/tanpa_deteksi_kedip.
 sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    {
         float mean[3] = {};
         for (int k = 0; k < kProbeW * kProbeH; k++) {
@@ -410,7 +410,7 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
                 previous = j;
             }
         const auto now_time = std::chrono::steady_clock::now();
-        if (count >= 4 && turns >= 2 && taken < 2 && now_time - last >= std::chrono::seconds(15) &&
+        if (count >= 4 && turns >= 2 && taken < 1 && now_time - last >= std::chrono::seconds(15) &&
             !NVN_FLAG("tanpa_deteksi_kedip")) {
             last = now_time;
             taken++;
@@ -437,4 +437,27 @@ sub(win, """    for (int k = 0; k < kPresentSlots; k++)
         check_probe(g_probes[k]);
     }
 """)
+# Sekalian vertex & lainnya: audit NaN/asal data vertex selalu aktif (matikan: <data>/tanpa_vigilar_nan), dan di
+# adegan 3D (> 400 draw) satu frame direkam ringan (daftar draw + gambar akhir) tiap 45 detik, maks. 3.
+exe = "runtime/src/nnsdk/nvn/executor.cpp"
+sub(exe, "    vigilar_nan_ = NVN_FLAG(\"vigilar_nan\");", "    vigilar_nan_ = !NVN_FLAG(\"tanpa_vigilar_nan\");")
+sub(exe, "    if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {", """    {
+        static uint64_t draws_before = 0;
+        static int periodic = 0;
+        static auto last_periodic = std::chrono::steady_clock::now();
+        const uint64_t in_frame = draws_ - draws_before;
+        draws_before = draws_;
+        const auto now_periodic = std::chrono::steady_clock::now();
+        if (in_frame > 400 && periodic < 3 && now_periodic - last_periodic >= std::chrono::seconds(45)) {
+            last_periodic = now_periodic;
+            periodic++;
+            full_trace_ = false;
+            trace_frame_ = frame_ + 1;
+            traced_draws_ = 0;
+            memset(trace_counts_, 0, sizeof trace_counts_);
+            NVN_LOG("traza del frame %llu (berkala, %llu draw)\\n", static_cast<unsigned long long>(trace_frame_),
+                    static_cast<unsigned long long>(in_frame));
+        }
+    }
+    if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {""")
 print("klark_patch ok")
