@@ -415,7 +415,7 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
         // Layar memutih (Dorm Entrance): rekam satu frame saat putih, lalu satu lagi saat sudah normal.
         const float brightness = (now_mean[0] + now_mean[1] + now_mean[2]) / 3;
         static int normal_age = 1000, pair = 0;
-        const bool washed = brightness > 190, normal = brightness > 30 && brightness < 160;
+        const bool washed = std::min({now_mean[0], now_mean[1], now_mean[2]}) > 220, normal = brightness > 30 && brightness < 160;
         if (pair == 0 && washed && normal_age <= 3 && !NVN_FLAG("tanpa_deteksi_kedip")) {
             pair = 1;
             NVN_LOG("kedip: layar memutih (RGB %.0f %.0f %.0f): frame direkam\\n", now_mean[0], now_mean[1], now_mean[2]);
@@ -449,19 +449,20 @@ sub(win, """    for (int k = 0; k < kPresentSlots; k++)
     }
 """)
 # Sekalian vertex & lainnya: di
-# adegan 3D (> 400 draw) satu frame direkam ringan (daftar draw + gambar akhir) tiap 45 detik, maks. 3.
+# adegan 3D (> 400 draw) satu frame direkam lengkap tiap 30 detik, maks. 2.
 exe = "runtime/src/nnsdk/nvn/executor.cpp"
 sub(exe, "    if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {", """    {
         static uint64_t draws_before = 0;
         static int periodic = 0;
         static auto last_periodic = std::chrono::steady_clock::now();
+        static int heavy = 0;  // frame 3D beruntun (layar judul cuma sekitar 400 draw)
         const uint64_t in_frame = draws_ - draws_before;
         draws_before = draws_;
         const auto now_periodic = std::chrono::steady_clock::now();
-        if (in_frame > 400 && periodic < 3 && now_periodic - last_periodic >= std::chrono::seconds(45)) {
+        if ((heavy = in_frame > 500 ? heavy + 1 : 0) > 200 && periodic < 2 && now_periodic - last_periodic >= std::chrono::seconds(30)) {
             last_periodic = now_periodic;
             periodic++;
-            full_trace_ = false;
+            full_trace_ = true;  // semua render target: cari pass pertama yang gambarnya rusak
             trace_frame_ = frame_ + 1;
             traced_draws_ = 0;
             memset(trace_counts_, 0, sizeof trace_counts_);
