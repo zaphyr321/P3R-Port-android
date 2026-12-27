@@ -522,4 +522,25 @@ sub(prog, """                if (++stage.nvn2_code_waits == kNvn2CodeUses)
             }
             const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));  // there now: ours from here on
 """)
+# Shader pack: kode yang tidak cocok dengan control section-nya (alamat berisi data lain) jangan direkam, dan yang
+# sudah terlanjur ada di p3r_shaders.pack dilewati saat warm-up.
+sub(prog, "    const auto* control = static_cast<const uint8_t*>(stage.control);\n    uint32_t begin = 0, end = 0;\n    memcpy(&begin, control + 0x700, 4);\n",
+    "    const auto* control = static_cast<const uint8_t*>(stage.control);\n"
+    "    if (nvnshader::is_nvn2_control(control)) {\n"
+    "        uint32_t length = 0;\n"
+    "        memcpy(&length, control + 0x38, 4);\n"
+    "        if (length > 0x110000 || length > bound) return;\n"
+    "        std::vector<uint8_t> check(length);\n"
+    "        if (safe_copy(check.data(), reinterpret_cast<const void*>(stage.code), length) != length ||\n"
+    "            !nvnshader::nvn2_code_matches(check.data(), check.size(), control))\n"
+    "            return;\n"
+    "    }\n"
+    "    uint32_t begin = 0, end = 0;\n    memcpy(&begin, control + 0x700, 4);\n")
+sub(prog, "            nvn::ProgramStage stage;\n            stage.code = reinterpret_cast<uint64_t>(code.data());\n",
+    "            if (nvnshader::is_nvn2_control(control.data()) &&\n"
+    "                !nvnshader::nvn2_code_matches(code.data(), s.size, control.data())) {  // entri rusak dari versi lama\n"
+    "                nvn::hud::warmup_progress(static_cast<int>(finished.fetch_add(1) + 1), static_cast<int>(todo.size()));\n"
+    "                continue;\n"
+    "            }\n"
+    "            nvn::ProgramStage stage;\n            stage.code = reinterpret_cast<uint64_t>(code.data());\n")
 print("klark_patch ok")
