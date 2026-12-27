@@ -386,8 +386,7 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
         constexpr int kHistory = 30;
         static float history[kHistory][3];
         static int jumps[kHistory];  // +1 melonjak terang, -1 melonjak gelap
-        static int seen = 0, taken = 0, follow = 0;
-        static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+        static int seen = 0, taken_at = 0;
         float* now_mean = history[seen % kHistory];
         for (int c = 0; c < 3; c++) now_mean[c] = mean[c] / (kProbeW * kProbeH);
         jumps[seen % kHistory] = 0;
@@ -413,26 +412,26 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
             NVN_LOG("derau: gambar penuh derau (selisih rata-rata %.0f): frame direkam\\n", rough);
             nvn::request_trace(true);
         }
-        if (follow && --follow == 0) nvn::request_trace(true);
-        int count = 0, turns = 0, previous = 0;
-        for (int k = std::max(0, seen - kHistory); k < seen; k++)
-            if (const int j = jumps[k % kHistory]) {
-                count++;
-                turns += previous && j != previous;
-                previous = j;
-            }
-        const auto now_time = std::chrono::steady_clock::now();
-        if (count >= 6 && turns >= 4 && taken < 1 && now_time - last >= std::chrono::seconds(15) &&
-            !NVN_FLAG("tanpa_deteksi_kedip")) {
-            last = now_time;
-            taken++;
-            NVN_LOG("kedip: %d lonjakan warna (%d berbalik arah) dalam %d frame; rata-rata RGB per frame:\\n", count, turns,
-                    std::min(seen, kHistory));
-            for (int k = std::max(0, seen - kHistory); k < seen; k++)
-                NVN_LOG("kedip:   %d: %.0f %.0f %.0f\\n", k, history[k % kHistory][0], history[k % kHistory][1],
-                        history[k % kHistory][2]);
+        // Layar memutih (Dorm Entrance): rekam satu frame saat putih, lalu satu lagi saat sudah normal.
+        const float brightness = (now_mean[0] + now_mean[1] + now_mean[2]) / 3;
+        static int normal_age = 1000, pair = 0;
+        const bool washed = brightness > 190, normal = brightness > 30 && brightness < 160;
+        if (pair == 0 && washed && normal_age <= 3 && !NVN_FLAG("tanpa_deteksi_kedip")) {
+            pair = 1;
+            NVN_LOG("kedip: layar memutih (RGB %.0f %.0f %.0f): frame direkam\\n", now_mean[0], now_mean[1], now_mean[2]);
             nvn::request_trace(true);
-            follow = 3;
+        } else if (pair == 1 && normal && seen > taken_at + 6) {
+            pair = 2;
+            NVN_LOG("kedip: layar normal lagi (RGB %.0f %.0f %.0f): frame pembanding direkam\\n", now_mean[0], now_mean[1],
+                    now_mean[2]);
+            nvn::request_trace(true);
+        }
+        if (pair == 1 && washed && !taken_at) taken_at = seen;
+        normal_age = normal ? 0 : normal_age + 1;
+        static int reported = 0;
+        if (washed && reported < 40) {
+            reported++;
+            NVN_LOG("kedip: frame %d putih (RGB %.0f %.0f %.0f)\\n", seen, now_mean[0], now_mean[1], now_mean[2]);
         }
     }
     if (NVN_FLAG("captura_barras")) {
@@ -449,10 +448,9 @@ sub(win, """    for (int k = 0; k < kPresentSlots; k++)
         check_probe(g_probes[k]);
     }
 """)
-# Sekalian vertex & lainnya: audit NaN/asal data vertex selalu aktif (matikan: <data>/tanpa_vigilar_nan), dan di
+# Sekalian vertex & lainnya: di
 # adegan 3D (> 400 draw) satu frame direkam ringan (daftar draw + gambar akhir) tiap 45 detik, maks. 3.
 exe = "runtime/src/nnsdk/nvn/executor.cpp"
-sub(exe, "    vigilar_nan_ = NVN_FLAG(\"vigilar_nan\");", "    vigilar_nan_ = !NVN_FLAG(\"tanpa_vigilar_nan\");")
 sub(exe, "    if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {", """    {
         static uint64_t draws_before = 0;
         static int periodic = 0;
