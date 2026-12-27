@@ -401,6 +401,18 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
             if (biggest > 14) jumps[seen % kHistory] = sum > 0 ? 1 : -1;
         }
         seen++;
+        // Gambar rusak seperti derau (Dorm Entrance): selisih sampel bersebelahan sangat besar di 8 frame beruntun.
+        float rough = 0;
+        for (int y = 0; y < kProbeH; y++)
+            for (int x = 1; x < kProbeW; x++) rough += std::fabs(lum[y * kProbeW + x] - lum[y * kProbeW + x - 1]);
+        rough /= kProbeH * (kProbeW - 1) * 3;
+        static int noisy = 0, noise_taken = 0;
+        noisy = rough > 70 ? noisy + 1 : 0;
+        if (noisy == 8 && noise_taken < 1) {
+            noise_taken++;
+            NVN_LOG("derau: gambar penuh derau (selisih rata-rata %.0f): frame direkam\\n", rough);
+            nvn::request_trace(true);
+        }
         if (follow && --follow == 0) nvn::request_trace(true);
         int count = 0, turns = 0, previous = 0;
         for (int k = std::max(0, seen - kHistory); k < seen; k++)
@@ -410,7 +422,7 @@ sub(win, "    if (NVN_FLAG(\"captura_barras\")) {\n        int rows[2]", """    
                 previous = j;
             }
         const auto now_time = std::chrono::steady_clock::now();
-        if (count >= 4 && turns >= 2 && taken < 1 && now_time - last >= std::chrono::seconds(15) &&
+        if (count >= 6 && turns >= 4 && taken < 1 && now_time - last >= std::chrono::seconds(15) &&
             !NVN_FLAG("tanpa_deteksi_kedip")) {
             last = now_time;
             taken++;
