@@ -546,4 +546,59 @@ sub(prog, "            nvn::ProgramStage stage;\n            stage.code = reinte
     "                continue;\n"
     "            }\n"
     "            nvn::ProgramStage stage;\n            stage.code = reinterpret_cast<uint64_t>(code.data());\n")
+# Kedip putih: simpan tabel warna (LUT 32x32x32) 32 frame terakhir; saat layar memutih, tulis ke <data>/kedip_lut.
+exe = "runtime/src/nnsdk/nvn/executor.cpp"
+sub(exe, "void Executor::copy_layers(Texture& array, Texture& volume, bool to_volume, uint32_t first, uint32_t count) {\n",
+    "constexpr uint32_t kLutBytes = 32 * 32 * 32 * 4, kLutSlots = 32;\n"
+    "static std::vector<uint8_t> g_lut_ring(kLutBytes * kLutSlots);\n"
+    "static uint64_t g_lut_frame[kLutSlots];\n"
+    "\n"
+    "void Executor::copy_layers(Texture& array, Texture& volume, bool to_volume, uint32_t first, uint32_t count) {\n")
+sub(exe, "    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;\n    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;\n    note_gpu_work();\n    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);\n}\n\nExecutor::AttachmentShadow*",
+    "    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;\n    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;\n    note_gpu_work();\n    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);\n"
+    "    if (to_volume && volume.vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && extent.width == 32 && extent.height == 32 &&\n"
+    "        total == 32) {\n"
+    "        Staging::Alloc a = staging_->alloc(kLutBytes + 8, 16);\n"
+    "        if (a.data) {\n"
+    "            VkBufferImageCopy r{};\n"
+    "            r.bufferOffset = a.offset;\n"
+    "            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};\n"
+    "            r.imageExtent = {32, 32, 32};\n"
+    "            note_gpu_work();\n"
+    "            vkCmdCopyImageToBuffer(cmd_, volume.image, VK_IMAGE_LAYOUT_GENERAL, a.buffer, 1, &r);\n"
+    "            const uint64_t stamp = frame_;\n"
+    "            memcpy(a.data + kLutBytes, &stamp, 8);\n"
+    "            const uint32_t slot = stamp % kLutSlots;\n"
+    "            inflight_[cur_].texel_readbacks.push_back({g_lut_ring.data() + slot * kLutBytes, a.data, kLutBytes});\n"
+    "            inflight_[cur_].texel_readbacks.push_back({reinterpret_cast<uint8_t*>(&g_lut_frame[slot]), a.data + kLutBytes, 8});\n"
+    "        }\n"
+    "    }\n"
+    "}\n\nExecutor::AttachmentShadow*")
+sub(exe, "void request_trace(bool full) {",
+    "void dump_lut_ring(int event) {\n"
+    "    const char* data = getenv(\"NIER_DATA\");\n"
+    "    const std::string dir = std::string(data ? data : \".\") + \"/kedip_lut\";\n"
+    "    mkdir(dir.c_str(), 0777);\n"
+    "    int written = 0;\n"
+    "    for (uint32_t i = 0; i < kLutSlots; i++) {\n"
+    "        if (!g_lut_frame[i]) continue;\n"
+    "        char name[64];\n"
+    "        snprintf(name, sizeof name, \"/k%d_f%llu.lut\", event, static_cast<unsigned long long>(g_lut_frame[i]));\n"
+    "        if (FILE* f = fopen((dir + name).c_str(), \"wb\")) {\n"
+    "            written += fwrite(g_lut_ring.data() + i * kLutBytes, kLutBytes, 1, f) == 1;\n"
+    "            fclose(f);\n"
+    "        }\n"
+    "    }\n"
+    "    NVN_LOG(\"kedip: kejadian %d, %d tabel warna disimpan di kedip_lut\\n\", event, written);\n"
+    "}\n"
+    "\n"
+    "void request_trace(bool full) {")
+sub("runtime/src/nnsdk/nvn/commands.h", "void request_trace(bool full);", "void request_trace(bool full);\nvoid dump_lut_ring(int event);")
+win = "runtime/src/nnsdk/nvn/window.cpp"
+sub(win, "        static int washed_run = 0;\n",
+    "        static int lut_wait = 0, lut_events = 0, lut_last = 0;\n"
+    "        if (lut_wait && !--lut_wait) nvn::dump_lut_ring(++lut_events);\n"
+    "        if (washed && !lut_wait && lut_events < 4 && seen > 900 && normal_age <= 3 && seen - lut_last > 100)\n"
+    "            lut_wait = 4, lut_last = seen;\n"
+    "        static int washed_run = 0;\n")
 print("klark_patch ok")
