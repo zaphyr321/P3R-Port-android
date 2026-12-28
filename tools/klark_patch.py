@@ -601,4 +601,35 @@ sub(win, "        static int washed_run = 0;\n",
     "        if (washed && !lut_wait && lut_events < 4 && seen > 900 && normal_age <= 3 && seen - lut_last > 100)\n"
     "            lut_wait = 4, lut_last = seen;\n"
     "        static int washed_run = 0;\n")
+# Diagnosa salah ambil shader: cek nvn2_code_matches cuma melihat jenis stage + posisi akhir, jadi shader lain yang
+# sama panjang bisa lolos. Kode yang sama di bawah control yang beda (word 0x10 dan 0x28) dicatat; perilaku tidak diubah.
+sub(prog, "// Pending stages whose memory may hold their code now: copied if it fits. With the mutex held.\n",
+    "static void cek_pasangan_kode(const nvn::ProgramStage& stage, const void* program, size_t k, const char* via) {\n"
+    "    if (!stage.code_size || !stage.control || !nvnshader::is_nvn2_control(stage.control)) return;\n"
+    "    const uint8_t* c = static_cast<const uint8_t*>(stage.control);\n"
+    "    std::array<uint64_t, 2> kunci{};\n"
+    "    memcpy(&kunci[0], c + 0x10, 8);\n"
+    "    memcpy(&kunci[1], c + 0x28, 8);\n"
+    "    static std::mutex m;\n"
+    "    static std::unordered_map<uint64_t, std::array<uint64_t, 2>> pemilik;  // salinan kode -> control pertamanya\n"
+    "    static int cocok = 0, salah = 0;\n"
+    "    std::lock_guard lock(m);\n"
+    "    const auto [it, baru] = pemilik.emplace(stage.code, kunci);\n"
+    "    if (baru) {\n"
+    "        if (++cocok % 200 == 0) NVN_LOG(\"NVN2 pasangan: %d kode unik, %d kali salah pasangan\\n\", cocok, salah);\n"
+    "    } else if (it->second != kunci && ++salah <= 60) {\n"
+    "        NVN_LOG(\"NVN2 SALAH PASANGAN (%s): program %p stage %zu jenis %u, %zu byte: kode milik control %016llx/%016llx \"\n"
+    "                \"dipakai control %016llx/%016llx\\n\", via, program, k, c[0x56], static_cast<size_t>(stage.code_size),\n"
+    "                static_cast<unsigned long long>(it->second[0]), static_cast<unsigned long long>(it->second[1]),\n"
+    "                static_cast<unsigned long long>(kunci[0]), static_cast<unsigned long long>(kunci[1]));\n"
+    "    }\n"
+    "}\n\n"
+    "// Pending stages whose memory may hold their code now: copied if it fits. With the mutex held.\n")
+sub(prog, "        stage.code_size = copy->size();\n        static std::atomic<int> logged{0};\n",
+    "        stage.code_size = copy->size();\n"
+    "        cek_pasangan_kode(stage, it->program, it->index, when);\n"
+    "        static std::atomic<int> logged{0};\n")
+sub(prog, "        if (!keep_nvn2_code(p->stages[k], count, stages, k, caller)) pending.push_back(k);  // NVN2: the code is only there now\n",
+    "        if (!keep_nvn2_code(p->stages[k], count, stages, k, caller)) pending.push_back(k);  // NVN2: the code is only there now\n"
+    "        else cek_pasangan_kode(p->stages[k], program, k, \"langsung\");\n")
 print("klark_patch ok")
