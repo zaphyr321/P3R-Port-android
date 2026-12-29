@@ -632,4 +632,29 @@ sub(prog, "        stage.code_size = copy->size();\n        static std::atomic<i
 sub(prog, "        if (!keep_nvn2_code(p->stages[k], count, stages, k, caller)) pending.push_back(k);  // NVN2: the code is only there now\n",
     "        if (!keep_nvn2_code(p->stages[k], count, stages, k, caller)) pending.push_back(k);  // NVN2: the code is only there now\n"
     "        else cek_pasangan_kode(p->stages[k], program, k, \"langsung\");\n")
+# Verifikasi pasti: kode hanya diterima kalau (control, kode) memang ada di file game (tools/p3r_verifikasi.h). Cek
+# bentuk bawaan meloloskan 322 dari 1151 shader yang salah di HP ini.
+hdr = "runtime/recompiler/nvn_shader.h"
+for nama in ("p3r_verifikasi.h", "p3r_kunci_shader.h"):
+    (root / "runtime/recompiler" / nama).write_text(pathlib.Path(__file__).with_name(nama).read_text(encoding="utf-8"),
+                                                    encoding="utf-8")
+sub(hdr, "inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* control) {",
+    "inline bool nvn2_code_shape(const uint8_t* code, size_t size, const uint8_t* control) {")
+sub(hdr, "// NVN2 compute: address and size of uniform buffer i",
+    "inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* control) {\n"
+    "    return nvn2_code_shape(code, size, control) && p3rv::asli(code, size, control);\n"
+    "}\n"
+    "// NVN2 compute: address and size of uniform buffer i")
+s_hdr = (root / hdr).read_text(encoding="utf-8")
+(root / hdr).write_text(s_hdr.replace("namespace nvnshader", '#include "p3r_verifikasi.h"\n\nnamespace nvnshader', 1),
+                        encoding="utf-8")
+# Kode yang sudah terbukti asli boleh dipakai program lain juga: jangan ditolak cuma karena sudah pernah disimpan.
+sub(prog, " ||\n            nvn2_kept_bytes(std::vector<uint8_t>(code), false)) {  // fits, but another stage's (or not there yet)\n",
+    ") {\n")
+sub(prog, " &&\n                    !nvn2_kept_bytes(std::vector<uint8_t>(code), false)) {\n", ") {\n")
+sub(prog, "        if (nvn2_kept_bytes(std::vector<uint8_t>(code), false)) continue;  // another stage's\n", "")
+sub(prog, "    p->generation = ++serial;\n",
+    "    p->generation = ++serial;\n"
+    "    if (p->generation % 500 == 0)\n"
+    "        NVN_LOG(\"verifikasi shader: %u cek cocok, %u cek ditolak\\n\", p3rv::cocok.load(), p3rv::ditolak.load());\n")
 print("klark_patch ok")
