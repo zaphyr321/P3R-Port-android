@@ -60,4 +60,40 @@ sub(vk, "    features.robustBufferAccess = VK_FALSE;\n",
     "    features.robustBufferAccess = VK_FALSE;\n"
     "    nvnshader::g_typeless_loads = features.shaderStorageImageReadWithoutFormat == VK_TRUE;\n"
     "    NVN_LOG(\"shaderStorageImageReadWithoutFormat: %d\\n\", nvnshader::g_typeless_loads ? 1 : 0);\n")
+# TLD.MS (0xb66, bit 78): fetch dari tekstur multisample di jalur "lower" (yang dipakai runtime). Selalu lewat TLD.B
+# Maxwell (bit 50 = multisample): koordinat di 248.., handle di 252, sample di 253. Register Ampere: x,y di Ra dan Ra+1,
+# sample di Rb; array: index, x di Ra, Ra+1 lalu y, sample di Rb, Rb+1.
+low = "third_party/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+sub(low, "                swizzle == ~0U || insn.Bits(76, 5) ||\n                insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||\n",
+    "                swizzle == ~0U || (insn.Bits(76, 5) & ~4U) ||\n"
+    "                (insn.Bits(78, 1) && dimension != 1 && !array) ||\n"
+    "                insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||\n")
+sub(low, "                return fail(index, \"native texel fetch mode or descriptor binding\");\n            }\n            const u32 binding = insn.Bits(54, 5);\n            if (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding) {\n",
+    """                return fail(index, "native texel fetch mode or descriptor binding");
+            }
+            const u32 binding = insn.Bits(54, 5);
+            if (insn.Bits(78, 1)) {
+                const auto copy = [&](u32 target, u32 source) {
+                    emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
+                };
+                if (source_a >= 249 || source_b >= (array ? 254U : 255U))
+                    return fail(index, "native multisample texel fetch registers");
+                u32 next = 248;
+                copy(next++, source_a);
+                copy(next++, source_a + 1);
+                if (array) copy(next++, source_b);
+                copy(253, array ? source_b + 1 : source_b);
+                emit(0x4c98000000000000ULL | predicate | 252 | (u64{15} << 39) |
+                     (u64{insn.Bits(40, 14)} << 20) | (u64{binding} << 34));
+                emit(0xdd00000000000000ULL | predicate | 248 | (u64{248} << 8) | (u64{252} << 20) |
+                     (u64{array ? 3U : 2U} << 28) | (u64{mask} << 31) | (u64{1} << 50) | (u64{7} << 51) |
+                     (u64{insn.Bits(90, 1)} << 49));
+                const u32 count = std::popcount(mask);
+                for (u32 component = 0; component < count; ++component)
+                    copy(component < 2 ? static_cast<u32>(dest) + component : second_dest + component - 2,
+                         248 + component);
+                break;
+            }
+            if (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding) {
+""")
 print("klark_eden_patch ok")
