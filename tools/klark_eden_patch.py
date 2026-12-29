@@ -96,4 +96,12 @@ sub(low, "                return fail(index, \"native texel fetch mode or descri
             }
             if (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding) {
 """)
+# SPIR-V 1.3: variabel Workgroup tidak boleh ada di daftar interface OpEntryPoint (baru boleh sejak 1.4). Tanpa ini 10
+# dari 829 shader asli (compute) gagal spirv-val.
+ctxf = "third_party/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
+sub(ctxf, "        interfaces.push_back(variable);\n\n        return std::make_tuple(variable, element_pointer, pointer);\n",
+    "        if (profile.supported_spirv >= 0x00010400) {\n            interfaces.push_back(variable);\n        }\n\n"
+    "        return std::make_tuple(variable, element_pointer, pointer);\n")
+sub(ctxf, "    interfaces.push_back(shared_memory_u32);\n",
+    "    if (profile.supported_spirv >= 0x00010400) {\n        interfaces.push_back(shared_memory_u32);\n    }\n")
 print("klark_eden_patch ok")
