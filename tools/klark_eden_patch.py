@@ -104,4 +104,35 @@ sub(ctxf, "        interfaces.push_back(variable);\n\n        return std::make_t
     "        return std::make_tuple(variable, element_pointer, pointer);\n")
 sub(ctxf, "    interfaces.push_back(shared_memory_u32);\n",
     "    if (profile.supported_spirv >= 0x00010400) {\n        interfaces.push_back(shared_memory_u32);\n    }\n")
+# Instruksi yang ada di shader asli tapi ditolak (ditemukan dengan menjalankan 1.666 shader asli).
+low = "third_party/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+# DEPBAR: cuma menunggu operasi async; di terjemahan semuanya sinkron, jadi semua bentuknya boleh.
+sub(low, '(scoreboard != 0xd000 && insn.words[1] != 0x800e && !(uses_async_copy && scoreboard == 0x8000)) || insn.words[2]) {',
+    '(scoreboard != 0xd000 && scoreboard != 0x900c && insn.words[1] != 0x800e && insn.words[1] != 0x8006 &&\n'
+    '                 !(uses_async_copy && scoreboard == 0x8000)) || insn.words[2]) {')
+# IMAD.MOV.U32 Rd, RZ, RZ, -c[]: dest = 0 - cbuf.
+sub(low, "            if (insn.Bits(24, 8) != 255 || insn.Bits(64, 8) != 255 || insn.words[2] != 0x078e00ff) {\n",
+    "            if (opcode == 0x624 && insn.Bits(24, 8) == 255 && insn.Bits(64, 8) == 255 && insn.Bits(62, 2) == 2 &&\n"
+    "                (insn.words[2] & ~0x200U) == 0x078e00ff) {\n"
+    "                const u32 source = operand(2, false);\n"
+    "                emit(base(0x5c10000000000000ULL) | (u64{255} << 8) | (u64{source} << 20) | (u64{1} << 48));\n"
+    "                break;\n"
+    "            }\n"
+    "            if (insn.Bits(24, 8) != 255 || insn.Bits(64, 8) != 255 || insn.words[2] != 0x078e00ff) {\n")
+# IMAD Rd, Ra, imm, -Rc (bit 75 = negasi Rc).
+sub(low, "            if (insn.words[1] != 48 || insn.words[2] != 0x078e02ff) {\n",
+    "            if ((insn.words[2] & ~0x2ffU) == 0x078e0800) {\n"
+    "                emit(0x5c10000000000000ULL | predicate | 253 | (u64{255} << 8) |\n"
+    "                     (u64{insn.Bits(64, 8)} << 20) | (u64{1} << 48));\n"
+    "                multiply_low(insn.Bits(24, 8), insn.words[1], 253, true);\n"
+    "                break;\n"
+    "            }\n"
+    "            if (insn.words[1] != 48 || insn.words[2] != 0x078e02ff) {\n")
+# STL.64 (spill dua register sekaligus).
+sub(low, "                (insn.words[2] != 0x00100800U && (store || insn.words[2] != 0x00300800U)))\n",
+    "                (insn.words[2] != 0x00100800U && !(store && insn.words[2] == 0x00100a00U && !(data & 1)) &&\n"
+    "                 (store || insn.words[2] != 0x00300800U)))\n")
+sub(low, "                 data | (u64{insn.Bits(24, 8)} << 8) | (u64{insn.Bits(40, 24)} << 20) | (u64{4} << 48));\n",
+    "                 data | (u64{insn.Bits(24, 8)} << 8) | (u64{insn.Bits(40, 24)} << 20) |\n"
+    "                 (u64{store && insn.words[2] == 0x00100a00U ? 5U : 4U} << 48));\n")
 print("klark_eden_patch ok")
